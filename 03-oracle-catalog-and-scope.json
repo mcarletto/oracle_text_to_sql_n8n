@@ -1,0 +1,699 @@
+{
+  "name": "Oracle | Catalog, Dictionary, and Relational Scope",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 02 — Documentar tabelas escolhidas com IA\n\nEste workflow documenta **somente** as tabelas informadas em `selected_tables`.\n\nEle é mais rápido e controlável que varrer o banco inteiro. Para cada tabela selecionada, ele:\n\n1. lê metadados Oracle;\n2. analisa até 150 linhas;\n3. mantém apenas colunas com pelo menos 1 valor não nulo na amostra;\n4. envia evidências para IA inferir descrições;\n5. gera um `README.md` no padrão do exemplo enviado.\n\n### Segurança\nO workflow envia amostras para IA. Evite tabelas com dados sensíveis ou masque antes, se necessário.",
+        "height": 600,
+        "width": 650,
+        "color": 4
+      },
+      "id": "635d6206-8573-42fe-a8b0-dabfbfbc6d71",
+      "name": "README - 02 Documentar selecionadas",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1440,
+        1056
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "execute",
+        "query": "{{ $json.query }}",
+        "options": {}
+      },
+      "id": "712ae18c-ab88-4c5c-86f6-89fbcbafa76f",
+      "name": "Consultar perfil + amostras Oracle",
+      "type": "n8n-nodes-base.oracleDatabase",
+      "typeVersion": 1,
+      "position": [
+        -576,
+        1360
+      ],
+      "alwaysOutputData": true,
+      "notes": "Seleciona metadados e amostra de até 150 linhas apenas das tabelas escolhidas."
+    },
+    {
+      "parameters": {
+        "jsCode": "\nfunction get(row, key) {\n  if (!row) return undefined;\n  if (row[key] !== undefined) return row[key];\n  if (row[key.toUpperCase()] !== undefined) return row[key.toUpperCase()];\n  const compact = key.replace(/_/g, '').toUpperCase();\n  for (const k of Object.keys(row)) {\n    if (k.replace(/_/g, '').toUpperCase() === compact) return row[k];\n  }\n  return undefined;\n}\nfunction clean(value) { return String(value ?? '').trim(); }\nfunction n(value) { const x = Number(value); return Number.isFinite(x) ? x : 0; }\n\nconst cfg = $('Configurar parâmetros1').first().json;\nconst rows = $input.all().map(i => i.json).filter(r => clean(get(r, 'table_name')) && clean(get(r, 'column_name')));\n\nif (rows.length === 0) {\n  throw new Error('A consulta Oracle não retornou atributos não nulos na amostra. Confira selected_tables, schema_owner_default, permissões e se as tabelas possuem dados nas primeiras 150 linhas.');\n}\n\nconst groups = new Map();\nfor (const r of rows) {\n  const owner = clean(get(r, 'owner'));\n  const tableName = clean(get(r, 'table_name'));\n  const key = `${owner}.${tableName}`;\n  if (!groups.has(key)) {\n    groups.set(key, {\n      owner,\n      table_name: tableName,\n      object_type: clean(get(r, 'object_type')),\n      table_comment: clean(get(r, 'table_comment')),\n      sample_row_count: n(get(r, 'sample_row_count')),\n      attributes: []\n    });\n  }\n  groups.get(key).attributes.push({\n    column_id: n(get(r, 'column_id')),\n    column_name: clean(get(r, 'column_name')),\n    data_type: clean(get(r, 'data_type')),\n    data_length: n(get(r, 'data_length')),\n    data_precision: get(r, 'data_precision'),\n    data_scale: get(r, 'data_scale'),\n    nullable: clean(get(r, 'nullable')),\n    oracle_comment: clean(get(r, 'column_comment')),\n    is_primary_key: clean(get(r, 'is_primary_key')),\n    is_foreign_key: clean(get(r, 'is_foreign_key')),\n    referenced_owner: clean(get(r, 'referenced_owner')),\n    referenced_table: clean(get(r, 'referenced_table')),\n    referenced_column: clean(get(r, 'referenced_column')),\n    non_null_count_sample: n(get(r, 'non_null_count_sample')),\n    sample_values: clean(get(r, 'sample_values'))\n  });\n}\n\nconst schema = {\n  type: 'object',\n  additionalProperties: false,\n  required: ['entity_name', 'entity_description', 'confidence', 'attributes', 'warnings'],\n  properties: {\n    entity_name: { type: 'string' },\n    entity_description: { type: 'string' },\n    confidence: { type: 'string', enum: ['alta', 'media', 'baixa'] },\n    attributes: {\n      type: 'array',\n      items: {\n        type: 'object',\n        additionalProperties: false,\n        required: ['field', 'description', 'confidence'],\n        properties: {\n          field: { type: 'string' },\n          description: { type: 'string' },\n          confidence: { type: 'string', enum: ['alta', 'media', 'baixa'] }\n        }\n      }\n    },\n    warnings: { type: 'array', items: { type: 'string' } }\n  }\n};\n\nconst systemPrompt = `Você é um analista de dados documentando um banco Oracle para criar um README técnico-funcional.\n\nRegras obrigatórias:\n1. Use apenas as evidências fornecidas: nome da tabela, nome da coluna, tipo, comentários Oracle, chaves, referências e amostras de valores.\n2. Não invente regras de negócio. Quando a evidência for fraca, escreva uma descrição conservadora e marque confiança baixa.\n3. Se valores de exemplo parecerem dado pessoal, documento, telefone, e-mail, placa, endereço ou informação sensível, ignore o valor literal e descreva o campo genericamente.\n4. A resposta deve ser em português do Brasil.\n5. Retorne somente JSON no schema solicitado.\n6. Mantenha descrições curtas, no padrão README: uma frase por entidade e uma frase por campo.\n\nconsidere a seguinte especificaçao: \n$('Configurar parâmetros1').first().json.spec_text\n\n`;\n\nconst out = [];\nfor (const entity of groups.values()) {\n  entity.attributes.sort((a,b) => a.column_id - b.column_id);\n  const compactProfile = entity.attributes.map(a => ({\n    campo: a.column_name,\n    tipo: a.data_type,\n    comentario_oracle: a.oracle_comment || null,\n    pk: a.is_primary_key === 'S',\n    fk: a.is_foreign_key === 'S',\n    referencia: a.is_foreign_key === 'S' ? `${a.referenced_owner}.${a.referenced_table}.${a.referenced_column}` : null,\n    nulos_na_amostra: Math.max(0, entity.sample_row_count - a.non_null_count_sample),\n    nao_nulos_na_amostra: a.non_null_count_sample,\n    exemplos: a.sample_values || null\n  }));\n\n  const userPrompt = `Contexto de negócio informado: ${cfg.business_context}\\n\\nDocumente a entidade abaixo.\\n\\nEntidade: ${entity.owner}.${entity.table_name}\\nTipo: ${entity.object_type}\\nComentário Oracle da entidade: ${entity.table_comment || '(sem comentário cadastrado)'}\\nLinhas analisadas na amostra: ${entity.sample_row_count}\\nAtributos com pelo menos 1 valor não nulo na amostra:\\n${JSON.stringify(compactProfile, null, 2)}\\n\\nRetorne:\\n- entity_name: usar o nome completo OWNER.TABLE;\\n- entity_description: descrição funcional provável da entidade;\\n- attributes: um item por atributo listado;\\n- warnings: alertas se houver baixa confiança, nomes ambíguos ou risco de dado sensível.`;\n\n  out.push({\n    json: {\n      entity_key: `${entity.owner}.${entity.table_name}`,\n      owner: entity.owner,\n      table_name: entity.table_name,\n      profile: entity,\n      openaiBody: {\n        model: cfg.openai_model,\n        input: [\n          { role: 'system', content: [{ type: 'input_text', text: systemPrompt }] },\n          { role: 'user', content: [{ type: 'input_text', text: userPrompt }] }\n        ],\n        text: {\n          format: {\n            type: 'json_schema',\n            name: 'oracle_table_documentation',\n            strict: true,\n            schema\n          }\n        }\n      }\n    }\n  });\n}\n\nreturn out;\n"
+      },
+      "id": "651b700b-0a35-4825-92a8-322760a0ee31",
+      "name": "Preparar prompts por entidade",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -320,
+        1360
+      ],
+      "notes": "Agrupa atributos por tabela e monta um prompt por entidade."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/responses",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpBearerAuth",
+        "sendHeaders": false,
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify($json.openaiBody) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "ca546bf7-18ba-4cdd-b4c6-af0b7e3a5113",
+      "name": "IA - inferir descrições",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        1360
+      ],
+      "notes": "Usa a Responses API da OpenAI. Configure OPENAI_API_KEY no ambiente do n8n ou preencha openai_api_key no node de parâmetros. "
+    },
+    {
+      "parameters": {
+        "jsCode": "\nfunction clean(value) { return String(value ?? '').trim(); }\nfunction md(value) { return clean(value).replace(/\\|/g, '\\\\|').replace(/\\r?\\n/g, ' '); }\nfunction extractText(response) {\n  if (!response) return '';\n  if (typeof response.output_text === 'string') return response.output_text;\n  if (typeof response.text === 'string') return response.text;\n  if (Array.isArray(response.output)) {\n    const chunks = [];\n    for (const out of response.output) {\n      if (Array.isArray(out.content)) {\n        for (const c of out.content) {\n          if (typeof c.text === 'string') chunks.push(c.text);\n          if (typeof c.output_text === 'string') chunks.push(c.output_text);\n        }\n      }\n    }\n    return chunks.join('\\n').trim();\n  }\n  return '';\n}\nfunction parseJsonText(text) {\n  let t = clean(text);\n  t = t.replace(/^```json\\s*/i, '').replace(/^```\\s*/i, '').replace(/```$/i, '').trim();\n  return JSON.parse(t);\n}\n\nconst cfg = $('Configurar parâmetros1').first().json;\nconst responses = $input.all().map(i => i.json);\nconst docs = [];\nconst parseWarnings = [];\n\nfor (const r of responses) {\n  try {\n    const text = extractText(r);\n    if (!text) throw new Error('Resposta sem output_text.');\n    const parsed = parseJsonText(text);\n    parsed.attributes = Array.isArray(parsed.attributes) ? parsed.attributes : [];\n    parsed.warnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];\n    docs.push(parsed);\n  } catch (e) {\n    parseWarnings.push(`Falha ao interpretar resposta da IA: ${e.message}`);\n  }\n}\n\ndocs.sort((a,b) => clean(a.entity_name).localeCompare(clean(b.entity_name), 'pt-BR'));\nconst generatedAt = new Date().toISOString();\nconst datePart = generatedAt.slice(0,10);\nconst databaseName = clean(cfg.database_name || 'Banco Oracle');\nconst sampleRows = Number(cfg.sample_rows || 150);\nlet totalAttributes = 0;\nfor (const d of docs) totalAttributes += d.attributes.length;\n\nconst lines = [];\nlines.push(`# ${databaseName} — Extração de Dados Operacionais`);\nlines.push('');\nlines.push(`Documentação automática gerada em ${generatedAt}.`);\nlines.push(`As descrições foram inferidas por IA a partir dos metadados Oracle, comentários cadastrados, chaves e amostra de até ${sampleRows} linhas por entidade.`);\nlines.push('Foram mantidos apenas atributos com pelo menos um valor não nulo na amostra analisada.');\nlines.push('');\nlines.push('Dúvidas sobre o significado final das entidades e campos devem ser validadas com o time responsável pelo sistema de origem.');\nlines.push('');\nlines.push('---');\nlines.push('');\nlines.push('## Entidades disponíveis');\nlines.push('');\nfor (const d of docs) {\n  lines.push(`### ${md(d.entity_name)}`);\n  lines.push(md(d.entity_description || cfg.empty_or_uncertain_text));\n  lines.push('');\n  lines.push('| Campo | Descrição |');\n  lines.push('|-------|-----------|');\n  for (const a of d.attributes) {\n    lines.push(`| ${md(a.field)} | ${md(a.description || cfg.empty_or_uncertain_text)} |`);\n  }\n  if (d.warnings && d.warnings.length) {\n    lines.push('');\n    lines.push('Observações de validação:');\n    for (const w of d.warnings) lines.push(`- ${md(w)}`);\n  }\n  lines.push('');\n  lines.push('---');\n  lines.push('');\n}\nif (parseWarnings.length) {\n  lines.push('## Alertas técnicos');\n  lines.push('');\n  for (const w of parseWarnings) lines.push(`- ${md(w)}`);\n  lines.push('');\n}\n\nconst readme = lines.join('\\n');\nconst jsonOut = {\n  database: databaseName,\n  generatedAt,\n  sampleRows,\n  selectedTables: clean(cfg.selected_tables).split(/[\\n,;]+/).map(x => x.trim()).filter(Boolean),\n  summary: { entityCount: docs.length, attributeCount: totalAttributes, parseWarningCount: parseWarnings.length },\n  entities: docs,\n  parseWarnings\n};\nconst readmeFileName = `README_oracle_dicionario_${datePart}.md`;\nconst jsonFileName = `dicionario_oracle_${datePart}.json`;\nreturn [{\n  json: { databaseName, generatedAt, totalEntities: docs.length, totalAttributes, readme, dicionarioDados: jsonOut, readmeFileName, jsonFileName, parseWarnings },\n  binary: {\n    readme: { data: Buffer.from(readme, 'utf8').toString('base64'), mimeType: 'text/markdown', fileName: readmeFileName },\n    json: { data: Buffer.from(JSON.stringify(jsonOut, null, 2), 'utf8').toString('base64'), mimeType: 'application/json', fileName: jsonFileName }\n  }\n}];\n"
+      },
+      "id": "791aeedd-bed7-4e41-8975-9e7d17cc844d",
+      "name": "Gerar README + arquivos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        320,
+        1360
+      ],
+      "notes": "Gera README.md e JSON final."
+    },
+    {
+      "parameters": {
+        "content": "## Campo `selected_tables`\n\nUse preferencialmente o formato completo:\n\n```text\nSCHEMA.TABELA_1\nSCHEMA.TABELA_2\n```\n\nTambém aceita vírgula ou ponto-e-vírgula.\n\nSe você informar apenas `TABELA_1`, o workflow usa `schema_owner_default` se estiver preenchido. Se não estiver, pode haver ambiguidade caso existam tabelas com o mesmo nome em schemas diferentes.",
+        "height": 440,
+        "width": 560,
+        "color": 4
+      },
+      "id": "71dbb5cf-5564-461d-b821-426429064cc7",
+      "name": "Formato de selected_tables",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -672,
+        1072
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c0dbd698-a121-401d-afae-6c2a81e1b44a",
+              "name": "database_name",
+              "value": "Banco Oracle",
+              "type": "string"
+            },
+            {
+              "id": "87957d12-94b7-474a-aea8-13c4b5453d82",
+              "name": "selected_tables",
+              "value": "SEU_SCHEMA.EXEMPLO_TABELA_1\nSEU_SCHEMA.EXEMPLO_TABELA_2",
+              "type": "string"
+            },
+            {
+              "id": "143ec25a-d9ae-452f-84f6-634052521acc",
+              "name": "schema_owner_default",
+              "value": "SEU_SCHEMA",
+              "type": "string"
+            },
+            {
+              "id": "9e075133-57dd-492d-ba3d-a375fba2ce51",
+              "name": "include_views",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "b7312847-b28b-4bb1-8cbf-a337749d951f",
+              "name": "include_materialized_views",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "ea9562a7-639b-4d6d-86f2-ccfb44d03cac",
+              "name": "exclude_oracle_system_schemas",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "74b1e2de-e669-48f7-8a51-fdb7d281ef3b",
+              "name": "sample_rows",
+              "value": 150,
+              "type": "number"
+            },
+            {
+              "id": "5b657aa4-ec30-41db-880d-fc21c750d396",
+              "name": "max_example_values_per_column",
+              "value": 10,
+              "type": "number"
+            },
+            {
+              "id": "ca1ce138-adcf-4299-8110-11878ad4cd14",
+              "name": "openai_model",
+              "value": "gpt-4.1-mini",
+              "type": "string"
+            },
+            {
+              "id": "4dc614b0-6349-4f1d-af26-29972ff67bd9",
+              "name": "openai_api_key",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "a8563c78-5a64-454d-85a8-2c0e110358a3",
+              "name": "business_context",
+              "value": "Contexto demonstrativo: dados sintéticos de um ERP Oracle.",
+              "type": "string"
+            },
+            {
+              "id": "1f6c234f-afaa-4a76-b152-5083e7d4889e",
+              "name": "empty_or_uncertain_text",
+              "value": "[MINIMUNDO FICTÍCIO — substitua por especificação autorizada antes de executar.]",
+              "type": "string"
+            },
+            {
+              "id": "0ea9f20b-59b0-41a2-8481-0458c9e62b2d",
+              "name": "spec_text",
+              "value": "[MINIMUNDO FICTÍCIO — substitua por especificação autorizada antes de executar.]",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "65850c4b-c251-4cf5-b178-054a6db0e237",
+      "name": "Configurar parâmetros1",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1056,
+        1360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 01 — Listar inventário ampliado Oracle\n\nEste workflow é rápido: não amostra dados e não chama IA.\n\nEle lista objetos a partir de `ALL_TAB_COLUMNS`, que costuma ser mais confiável para descobrir tabelas/views com colunas visíveis para a credencial.\n\nTambém pode listar `VIEW`, `MATERIALIZED VIEW` e `SYNONYM`, porque muitas aplicações acessam objetos Oracle por sinônimos ou views.\n\nDepois, copie apenas as entidades desejadas no formato `SCHEMA.TABELA` para o workflow **02 — Documentar tabelas escolhidas**.\n\n### Conceito\n- **Schema** = dono/namespace.\n- **Tabela/View** = entidade a documentar.\n- **Coluna** = atributo.",
+        "height": 520,
+        "width": 620,
+        "color": 5
+      },
+      "id": "c8edc407-03d8-4b3c-ab80-b290360c25eb",
+      "name": "README - 01B Inventario ampliado",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1504,
+        -16
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "6e1029f5-ed01-4e4d-8c2e-108fba8f8214",
+      "name": "Executar manualmente",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1296,
+        1360
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "fd76586a-5d43-49a8-bb1d-5445c612f2ae",
+              "name": "database_name",
+              "value": "Banco Oracle",
+              "type": "string"
+            },
+            {
+              "id": "89b4b522-4cf9-4dd5-b303-56e168a874a3",
+              "name": "schema_mode",
+              "value": "SPECIFIC",
+              "type": "string"
+            },
+            {
+              "id": "a7c8cc2f-990e-4ffd-a172-fed6952e69d0",
+              "name": "schema_owner",
+              "value": "SEU_SCHEMA",
+              "type": "string"
+            },
+            {
+              "id": "6cfbf6ec-2676-42bc-aa6c-dcb945d8e39e",
+              "name": "include_tables",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "432bc567-5935-4a98-b26c-daeffa5760e4",
+              "name": "include_views",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "c6d7892e-9847-4cdb-875e-a30930590ced",
+              "name": "include_materialized_views",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "525575ee-1702-4645-9b84-ae31d90ef821",
+              "name": "include_synonyms",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "a0ae80c5-9b73-4aba-a53e-1a26f572a6ee",
+              "name": "exclude_oracle_system_schemas",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "8fbb2762-3ddb-49b0-9fb0-766f91406b9f",
+              "name": "name_like",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "febf91da-aa06-4226-8b2b-f294ae5b2041",
+              "name": "max_entities",
+              "value": 300,
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "61a39806-d044-48b4-bfb7-d03790d3a107",
+      "name": "Configurar parâmetros",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1232,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst cfg = $input.first().json;\n\nfunction asBool(value) {\n  return value === true || value === 'true' || value === 'S' || value === 'Y' || value === 1 || value === '1';\n}\nfunction clean(value) { return String(value ?? '').trim(); }\nfunction sqlString(value) { return clean(value).replace(/'/g, \"''\"); }\nfunction positiveInt(value, fallback, min, max) {\n  const n = parseInt(value, 10);\n  if (!Number.isFinite(n) || n < min) return fallback;\n  return Math.min(n, max);\n}\n\nconst schemaMode = clean(cfg.schema_mode || 'ALL_VISIBLE').toUpperCase();\nconst schemaOwner = clean(cfg.schema_owner).toUpperCase();\nconst includeTables = asBool(cfg.include_tables);\nconst includeViews = asBool(cfg.include_views);\nconst includeMViews = asBool(cfg.include_materialized_views);\nconst includeSynonyms = asBool(cfg.include_synonyms);\nconst excludeSystem = asBool(cfg.exclude_oracle_system_schemas);\nconst nameLike = clean(cfg.name_like || cfg.table_name_like).toUpperCase();\nconst maxEntities = positiveInt(cfg.max_entities, 10000, 1, 50000);\n\nif (!includeTables && !includeViews && !includeMViews && !includeSynonyms) {\n  throw new Error('Marque pelo menos um tipo de objeto para listar.');\n}\n\nconst systemSchemas = [\n  'SYS','SYSTEM','XDB','WMSYS','ORDSYS','MDSYS','CTXSYS','DBSNMP','OUTLN','AUDSYS','OJVMSYS','GSMADMIN_INTERNAL',\n  'APPQOSSYS','DVSYS','LBACSYS','REMOTE_SCHEDULER_AGENT','XS$NULL','ANONYMOUS','ORDDATA','OLAPSYS','SI_INFORMTN_SCHEMA',\n  'DIP','ORACLE_OCM','SYSMAN','APEX_030200','APEX_040000','APEX_050000','APEX_180200','APEX_190100','APEX_PUBLIC_USER',\n  'FLOWS_FILES','MDDATA','SPATIAL_CSW_ADMIN_USR','SPATIAL_WFS_ADMIN_USR','GGSYS','GSMCATUSER','GSMUSER','DVF','DGPDB_INT'\n];\n\nfunction ownerFilter(alias) {\n  if (schemaMode === 'SPECIFIC') {\n    if (!schemaOwner) throw new Error('schema_mode=SPECIFIC exige preencher schema_owner.');\n    return `AND ${alias}.owner = '${sqlString(schemaOwner)}'`;\n  }\n  if (schemaMode === 'CURRENT_SCHEMA') {\n    return `AND ${alias}.owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')`;\n  }\n  if (schemaMode === 'ALL_VISIBLE') return '';\n  throw new Error(`schema_mode inválido: ${schemaMode}. Use ALL_VISIBLE, SPECIFIC ou CURRENT_SCHEMA.`);\n}\nfunction systemFilter(alias) {\n  return excludeSystem ? `AND ${alias}.owner NOT IN (${systemSchemas.map(s => `'${s}'`).join(',')})` : '';\n}\nfunction nameFilter(alias, field='table_name') {\n  return nameLike ? `AND UPPER(${alias}.${field}) LIKE '%${sqlString(nameLike)}%'` : '';\n}\n\nconst typePredicates = [];\nif (includeTables) typePredicates.push(`EXISTS (SELECT 1 FROM all_tables t2 WHERE t2.owner = c.owner AND t2.table_name = c.table_name)`);\nif (includeViews) typePredicates.push(`EXISTS (SELECT 1 FROM all_views v2 WHERE v2.owner = c.owner AND v2.view_name = c.table_name)`);\nif (includeMViews) typePredicates.push(`EXISTS (SELECT 1 FROM all_mviews mv2 WHERE mv2.owner = c.owner AND mv2.mview_name = c.table_name)`);\nconst typeFilter = typePredicates.length ? `AND (${typePredicates.join(' OR ')})` : 'AND 1=0';\n\nlet synonymSql = '';\nif (includeSynonyms) {\n  const synOwnerFilter = schemaMode === 'SPECIFIC'\n    ? `AND s.owner = '${sqlString(schemaOwner)}'`\n    : schemaMode === 'CURRENT_SCHEMA'\n      ? `AND s.owner IN (SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), 'PUBLIC')`\n      : '';\n  const synSystemFilter = excludeSystem ? `AND s.owner NOT IN (${systemSchemas.map(x => `'${x}'`).join(',')})` : '';\n  const synNameFilter = nameLike ? `AND (UPPER(s.synonym_name) LIKE '%${sqlString(nameLike)}%' OR UPPER(s.table_name) LIKE '%${sqlString(nameLike)}%' OR UPPER(s.table_owner) LIKE '%${sqlString(nameLike)}%')` : '';\n  synonymSql = `\n  UNION ALL\n  SELECT\n    'SYNONYM' AS row_kind,\n    s.owner AS schema_name,\n    s.synonym_name AS table_name,\n    'SYNONYM' AS object_type,\n    CAST(NULL AS VARCHAR2(4000)) AS table_comment,\n    CAST(NULL AS NUMBER) AS column_count,\n    CAST(NULL AS NUMBER) AS not_nullable_column_count,\n    CAST(NULL AS NUMBER) AS estimated_rows,\n    CAST(NULL AS DATE) AS last_ddl_time,\n    s.table_owner AS referenced_owner,\n    s.table_name AS referenced_table\n  FROM all_synonyms s\n  WHERE 1=1\n    ${synOwnerFilter}\n    ${synSystemFilter}\n    ${synNameFilter}\n  `;\n}\n\nconst query = `\nWITH visible_entities AS (\n  SELECT\n    'ENTITY' AS row_kind,\n    c.owner AS schema_name,\n    c.table_name AS table_name,\n    COALESCE(\n      MAX(CASE WHEN o.object_type IN ('TABLE','VIEW','MATERIALIZED VIEW') THEN o.object_type END),\n      CASE\n        WHEN MAX(v.view_name) IS NOT NULL THEN 'VIEW'\n        WHEN MAX(mv.mview_name) IS NOT NULL THEN 'MATERIALIZED VIEW'\n        WHEN MAX(t.table_name) IS NOT NULL THEN 'TABLE'\n        ELSE 'UNKNOWN_WITH_COLUMNS'\n      END\n    ) AS object_type,\n    MAX(tc.comments) AS table_comment,\n    COUNT(c.column_name) AS column_count,\n    SUM(CASE WHEN c.nullable = 'N' THEN 1 ELSE 0 END) AS not_nullable_column_count,\n    MAX(t.num_rows) AS estimated_rows,\n    MAX(o.last_ddl_time) AS last_ddl_time,\n    CAST(NULL AS VARCHAR2(128)) AS referenced_owner,\n    CAST(NULL AS VARCHAR2(128)) AS referenced_table\n  FROM all_tab_columns c\n  LEFT JOIN all_objects o\n    ON o.owner = c.owner\n   AND o.object_name = c.table_name\n   AND o.object_type IN ('TABLE','VIEW','MATERIALIZED VIEW')\n  LEFT JOIN all_tables t\n    ON t.owner = c.owner\n   AND t.table_name = c.table_name\n  LEFT JOIN all_views v\n    ON v.owner = c.owner\n   AND v.view_name = c.table_name\n  LEFT JOIN all_mviews mv\n    ON mv.owner = c.owner\n   AND mv.mview_name = c.table_name\n  LEFT JOIN all_tab_comments tc\n    ON tc.owner = c.owner\n   AND tc.table_name = c.table_name\n  WHERE 1=1\n    ${ownerFilter('c')}\n    ${systemFilter('c')}\n    ${nameFilter('c', 'table_name')}\n    ${typeFilter}\n  GROUP BY c.owner, c.table_name\n), all_rows AS (\n  SELECT * FROM visible_entities\n  ${synonymSql}\n)\nSELECT *\nFROM (\n  SELECT * FROM all_rows\n  ORDER BY row_kind, schema_name, table_name\n)\nWHERE ROWNUM <= ${maxEntities}\n`;\n\nreturn [{ json: { ...cfg, query, generated_query_at: new Date().toISOString(), effective_schema_mode: schemaMode } }];\n"
+      },
+      "id": "20761b30-5691-4480-b86d-7ba474833013",
+      "name": "Montar SQL - inventario ampliado",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -976,
+        336
+      ],
+      "notes": "Gera SQL leve para listar schemas e tabelas visíveis sem amostrar dados."
+    },
+    {
+      "parameters": {
+        "operation": "execute",
+        "query": "{{ $json.query }}",
+        "options": {}
+      },
+      "id": "536a3179-1e11-4422-ba03-a1213f631547",
+      "name": "Consultar inventario Oracle",
+      "type": "n8n-nodes-base.oracleDatabase",
+      "typeVersion": 1,
+      "position": [
+        -688,
+        336
+      ],
+      "alwaysOutputData": true,
+      "notes": "Selecione sua credencial Oracle. Consulta apenas catálogo Oracle, sem varrer dados."
+    },
+    {
+      "parameters": {
+        "jsCode": "\nfunction get(row, key) {\n  if (!row) return undefined;\n  if (row[key] !== undefined) return row[key];\n  if (row[key.toUpperCase()] !== undefined) return row[key.toUpperCase()];\n  const compact = key.replace(/_/g, '').toUpperCase();\n  for (const k of Object.keys(row)) {\n    if (k.replace(/_/g, '').toUpperCase() === compact) return row[k];\n  }\n  return undefined;\n}\nfunction clean(v) { return String(v ?? '').trim(); }\nfunction md(v) { return clean(v).replace(/\\|/g, '\\\\|').replace(/\\r?\\n/g, ' '); }\nfunction n(v) { const x = Number(v); return Number.isFinite(x) ? x : 0; }\n\nconst cfg = $('Configurar parâmetros').first().json;\nconst rows = $input.all().map(i => i.json);\nconst entityRows = rows\n  .filter(r => clean(get(r, 'row_kind')).toUpperCase() === 'ENTITY')\n  .filter(r => clean(get(r, 'schema_name')) && clean(get(r, 'table_name')));\nconst synonymRows = rows\n  .filter(r => clean(get(r, 'row_kind')).toUpperCase() === 'SYNONYM')\n  .filter(r => clean(get(r, 'schema_name')) && clean(get(r, 'table_name')));\n\nentityRows.sort((a,b) => `${get(a,'schema_name')}.${get(a,'table_name')}`.localeCompare(`${get(b,'schema_name')}.${get(b,'table_name')}`, 'pt-BR'));\nsynonymRows.sort((a,b) => `${get(a,'schema_name')}.${get(a,'table_name')}`.localeCompare(`${get(b,'schema_name')}.${get(b,'table_name')}`, 'pt-BR'));\n\nconst generatedAt = new Date().toISOString();\nconst datePart = generatedAt.slice(0,10);\nconst databaseName = clean(cfg.database_name || 'Banco Oracle');\n\nconst bySchema = new Map();\nfor (const r of entityRows) {\n  const schema = clean(get(r, 'schema_name'));\n  if (!bySchema.has(schema)) bySchema.set(schema, []);\n  bySchema.get(schema).push(r);\n}\nconst byType = {};\nfor (const r of entityRows) {\n  const type = clean(get(r,'object_type')) || 'UNKNOWN';\n  byType[type] = (byType[type] || 0) + 1;\n}\n\nconst selectedTemplate = entityRows.map(r => `${clean(get(r,'schema_name'))}.${clean(get(r,'table_name'))}`).join('\\n');\n\nconst lines = [];\nlines.push(`# Inventário Oracle para seleção — ${databaseName}`);\nlines.push('');\nlines.push(`Gerado em ${generatedAt}.`);\nlines.push('');\nlines.push('Use esta lista para escolher quais entidades serão documentadas no workflow **02 - Documentar tabelas escolhidas**.');\nlines.push('Copie os nomes no formato `SCHEMA.TABELA` para o campo `selected_tables`.');\nlines.push('');\nlines.push('## Resumo');\nlines.push('');\nlines.push('| Métrica | Quantidade |');\nlines.push('|---|---:|');\nlines.push(`| Entidades com colunas visíveis | ${entityRows.length} |`);\nfor (const [type,count] of Object.entries(byType).sort()) lines.push(`| ${md(type)} | ${count} |`);\nlines.push(`| Sinônimos visíveis | ${synonymRows.length} |`);\nlines.push('');\nlines.push('---');\nlines.push('');\n\nfor (const [schema, items] of bySchema) {\n  lines.push(`## Schema ${md(schema)}`);\n  lines.push('');\n  lines.push('| Seleção | Tipo | Colunas | Colunas NOT NULL | Linhas estimadas | Comentário |');\n  lines.push('|---|---|---:|---:|---:|---|');\n  for (const r of items) {\n    const selection = `${clean(get(r,'schema_name'))}.${clean(get(r,'table_name'))}`;\n    lines.push(`| \\`${md(selection)}\\` | ${md(get(r,'object_type'))} | ${n(get(r,'column_count'))} | ${n(get(r,'not_nullable_column_count'))} | ${n(get(r,'estimated_rows')) || ''} | ${md(get(r,'table_comment') || '')} |`);\n  }\n  lines.push('');\n}\n\nif (synonymRows.length) {\n  lines.push('---');\n  lines.push('');\n  lines.push('## Sinônimos visíveis');\n  lines.push('');\n  lines.push('Use esta seção quando você conhece uma tabela pelo nome de aplicação, mas ela aponta para outro owner/schema. Para documentar, prefira copiar a entidade real em `Destino real`.');\n  lines.push('');\n  lines.push('| Sinônimo | Destino real |');\n  lines.push('|---|---|');\n  for (const r of synonymRows.slice(0, 2000)) {\n    const syn = `${clean(get(r,'schema_name'))}.${clean(get(r,'table_name'))}`;\n    const target = `${clean(get(r,'referenced_owner'))}.${clean(get(r,'referenced_table'))}`;\n    lines.push(`| \\`${md(syn)}\\` | \\`${md(target)}\\` |`);\n  }\n  if (synonymRows.length > 2000) lines.push(`| ... | ${synonymRows.length - 2000} sinônimos adicionais omitidos do Markdown |`);\n  lines.push('');\n}\n\nif (!entityRows.length) {\n  lines.push('## Diagnóstico');\n  lines.push('');\n  lines.push('Nenhuma entidade com coluna visível foi retornada. Possíveis causas: credencial sem privilégio de catálogo/SELECT nos schemas, conexão apontando para outro service/PDB, filtro de schema/nome restritivo ou objetos acessados apenas por sinônimo sem privilégio direto no objeto base.');\n  lines.push('');\n}\n\nconst markdown = lines.join('\\n');\nconst txt = selectedTemplate || '';\nconst jsonOut = {\n  database: databaseName,\n  generatedAt,\n  parameters: cfg,\n  summary: {\n    entityCount: entityRows.length,\n    synonymCount: synonymRows.length,\n    byType,\n    schemaCount: bySchema.size,\n  },\n  entities: entityRows.map(r => ({\n    selection: `${clean(get(r,'schema_name'))}.${clean(get(r,'table_name'))}`,\n    schema: clean(get(r,'schema_name')),\n    name: clean(get(r,'table_name')),\n    type: clean(get(r,'object_type')),\n    columnCount: n(get(r,'column_count')),\n    notNullableColumnCount: n(get(r,'not_nullable_column_count')),\n    estimatedRows: n(get(r,'estimated_rows')),\n    comment: clean(get(r,'table_comment')),\n  })),\n  synonyms: synonymRows.map(r => ({\n    synonym: `${clean(get(r,'schema_name'))}.${clean(get(r,'table_name'))}`,\n    target: `${clean(get(r,'referenced_owner'))}.${clean(get(r,'referenced_table'))}`,\n    owner: clean(get(r,'schema_name')),\n    name: clean(get(r,'table_name')),\n    targetOwner: clean(get(r,'referenced_owner')),\n    targetName: clean(get(r,'referenced_table')),\n  })),\n};\n\nreturn [{\n  json: {\n    databaseName,\n    generatedAt,\n    totalEntities: entityRows.length,\n    totalSynonyms: synonymRows.length,\n    schemas: [...bySchema.keys()],\n    byType,\n    selectionText: txt,\n    markdown,\n    fileNameMarkdown: `inventario_oracle_para_selecionar_${datePart}.md`,\n    fileNameTxt: `tabelas_oracle_para_selecionar_${datePart}.txt`,\n    fileNameJson: `inventario_oracle_para_selecionar_${datePart}.json`,\n  },\n  binary: {\n    markdown: {\n      data: Buffer.from(markdown, 'utf8').toString('base64'),\n      mimeType: 'text/markdown',\n      fileName: `inventario_oracle_para_selecionar_${datePart}.md`,\n    },\n    selectionText: {\n      data: Buffer.from(txt, 'utf8').toString('base64'),\n      mimeType: 'text/plain',\n      fileName: `tabelas_oracle_para_selecionar_${datePart}.txt`,\n    },\n    json: {\n      data: Buffer.from(JSON.stringify(jsonOut, null, 2), 'utf8').toString('base64'),\n      mimeType: 'application/json',\n      fileName: `inventario_oracle_para_selecionar_${datePart}.json`,\n    },\n  }\n}];\n"
+      },
+      "id": "dff687d6-1654-4d97-a019-c4963ad02d06",
+      "name": "Gerar arquivos do inventario",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -416,
+        336
+      ],
+      "notes": "Gera Markdown, TXT para copiar no próximo workflow e JSON."
+    },
+    {
+      "parameters": {
+        "content": "## Como escolher as tabelas\n\nAbra `tabelas_oracle_para_selecionar_YYYY-MM-DD.txt`.\n\nApague o que não quer documentar e mantenha apenas algo assim:\n\n```text\nMEU_SCHEMA.CLIENTES\nMEU_SCHEMA.VENDAS\nMEU_SCHEMA.PASSAGENS\n```\n\nCole esse bloco em `selected_tables` no workflow 02.\n\nSe a tabela que você esperava só aparece em **Sinônimos**, copie o `Destino real`, não o nome do sinônimo.",
+        "height": 420,
+        "width": 520,
+        "color": 5
+      },
+      "id": "f5bdbf4b-e189-486c-90e9-7413af786890",
+      "name": "Como escolher",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -624,
+        -16
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1B Oracle → Escopo relacional para README\n\nUse este workflow entre o inventário inicial e o workflow de README com IA.\n\n**Entrada:** tabelas que você já sabe que quer documentar.\n\n**Saída:** lista expandida de tabelas relacionadas por FK/PK, tabelas ponte e candidatas por nome de coluna.\n\nO objetivo é evitar um README pobre por falta de tabelas de contexto.",
+        "height": 400,
+        "width": 620
+      },
+      "id": "5d1644dd-190b-424a-9b69-3c04dd250790",
+      "name": "README - Objetivo do fluxo intermediário",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1488,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "9643e2dc-872b-4084-8820-c6f71dd764dd",
+              "name": "database_name",
+              "value": "Banco Oracle",
+              "type": "string"
+            },
+            {
+              "id": "a9e5d252-2e50-4df7-a295-7870c8211393",
+              "name": "schema_owner",
+              "value": "SEU_SCHEMA",
+              "type": "string"
+            },
+            {
+              "id": "6ccf0283-b38f-4462-8fb4-a6d3a0512afa",
+              "name": "selected_tables",
+              "value": "SEU_SCHEMA.EXEMPLO_TABELA_1\nSEU_SCHEMA.EXEMPLO_TABELA_2",
+              "type": "string"
+            },
+            {
+              "id": "431ecb3c-8ead-4c1c-afaa-2d02f1a22c82",
+              "name": "expansion_depth",
+              "value": 2,
+              "type": "number"
+            },
+            {
+              "id": "bea589f5-d4c9-4e81-aa2c-b2ac87b653f6",
+              "name": "include_parent_tables",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "e0995fd5-604c-4954-814b-21cac60255d2",
+              "name": "include_child_tables",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "309c6a72-e591-40d5-a98d-b49bf92ae613",
+              "name": "include_junction_tables",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "fb41c4e3-8e98-4fe1-b792-374e68f9dc3f",
+              "name": "include_column_name_candidates",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "c669d7d9-5eb8-4335-aac4-ca0dbecfa16b",
+              "name": "include_low_confidence_candidates_in_output",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "9a4a191d-e53a-4dcf-8e79-4ff13c64a13f",
+              "name": "allow_cross_schema_relationships",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "73967c9e-2cb9-44c8-980a-51cb5ec1c349",
+              "name": "exclude_oracle_system_schemas",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "40949867-3b4f-4d8b-91ee-9740338b61a5",
+              "name": "max_relationship_rows",
+              "value": 20000,
+              "type": "number"
+            },
+            {
+              "id": "20fad0f4-dbe9-41f7-97c1-2b793ed82d81",
+              "name": "max_column_candidate_rows",
+              "value": 20000,
+              "type": "number"
+            },
+            {
+              "id": "31d7fa8f-5431-4494-976d-48768efc398c",
+              "name": "max_tables_output",
+              "value": 300,
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "f3b85465-4f6c-4c2c-a68c-4cc8b0d3dddf",
+      "name": "Configurar tabelas escolhidas",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1168,
+        816
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst cfg = $input.first().json;\n\nfunction clean(v) { return String(v ?? '').trim(); }\nfunction asBool(v) { return v === true || v === 'true' || v === 'S' || v === 'Y' || v === 1 || v === '1'; }\nfunction sql(v) { return clean(v).replace(/'/g, \"''\"); }\nfunction intParam(v, fallback, min, max) {\n  const n = parseInt(v, 10);\n  if (!Number.isFinite(n) || n < min) return fallback;\n  return Math.min(n, max);\n}\n\nconst schemaOwner = clean(cfg.schema_owner).toUpperCase();\nconst rawSelected = clean(cfg.selected_tables);\nif (!rawSelected) throw new Error('Preencha selected_tables com uma tabela por linha ou separadas por vírgula. Ex.: FIN.CLIENTES');\n\nconst includeSystem = !asBool(cfg.exclude_oracle_system_schemas);\nconst crossSchema = asBool(cfg.allow_cross_schema_relationships);\nconst maxRelationshipRows = intParam(cfg.max_relationship_rows, 20000, 1000, 200000);\nconst maxColumnCandidateRows = intParam(cfg.max_column_candidate_rows, 20000, 1000, 200000);\n\nconst seeds = rawSelected\n  .split(/[\\n,;]+/)\n  .map(x => clean(x).replace(/\"/g, '').toUpperCase())\n  .filter(Boolean)\n  .map((entry, idx) => {\n    const parts = entry.split('.').map(clean).filter(Boolean);\n    if (parts.length >= 2) return { owner: parts[0], table: parts.slice(1).join('.'), order: idx + 1, raw: entry };\n    return { owner: schemaOwner || null, table: parts[0], order: idx + 1, raw: entry };\n  });\n\nconst unique = new Map();\nfor (const s of seeds) {\n  const key = `${s.owner || '*'}|${s.table}`;\n  if (!unique.has(key)) unique.set(key, s);\n}\nconst seedRows = [...unique.values()];\nif (seedRows.length === 0) throw new Error('Nenhuma tabela válida em selected_tables.');\n\nconst seedSql = seedRows.map(s => {\n  const owner = s.owner ? `'${sql(s.owner)}'` : 'CAST(NULL AS VARCHAR2(128))';\n  return `SELECT ${owner} AS seed_owner, '${sql(s.table)}' AS seed_table, ${s.order} AS seed_order, '${sql(s.raw)}' AS seed_raw FROM dual`;\n}).join('\\nUNION ALL\\n');\n\nconst systemSchemas = [\n  'SYS','SYSTEM','XDB','WMSYS','ORDSYS','MDSYS','CTXSYS','DBSNMP','OUTLN','AUDSYS','OJVMSYS','GSMADMIN_INTERNAL',\n  'APPQOSSYS','DVSYS','LBACSYS','REMOTE_SCHEDULER_AGENT','XS$NULL','ANONYMOUS','ORDDATA','OLAPSYS','SI_INFORMTN_SCHEMA',\n  'DIP','ORACLE_OCM','SYSMAN','APEX_030200','APEX_040000','APEX_050000','APEX_180200','APEX_190100','APEX_PUBLIC_USER',\n  'FLOWS_FILES','MDDATA','SPATIAL_CSW_ADMIN_USR','SPATIAL_WFS_ADMIN_USR','GGSYS','GSMCATUSER','GSMUSER','DVF','DGPDB_INT'\n];\nconst systemFilterO = includeSystem ? '' : `AND o.owner NOT IN (${systemSchemas.map(s => `'${s}'`).join(',')})`;\nconst systemFilterC = includeSystem ? '' : `AND c.owner NOT IN (${systemSchemas.map(s => `'${s}'`).join(',')})`;\nconst systemFilterR = includeSystem ? '' : `AND fk.owner NOT IN (${systemSchemas.map(s => `'${s}'`).join(',')}) AND pk.owner NOT IN (${systemSchemas.map(s => `'${s}'`).join(',')})`;\n\n// Se schema_owner estiver preenchido, limita a análise principal nele. Relações cross-schema diretas continuam entrando se allow_cross_schema_relationships=true.\nconst schemaOwnerScopeUnion = schemaOwner ? `\\n  UNION SELECT '${sql(schemaOwner)}' AS owner FROM dual` : '';\nconst relationshipWhere = crossSchema\n  ? `AND (fk.owner IN (SELECT owner FROM scope_owners) OR pk.owner IN (SELECT owner FROM scope_owners) OR fk.r_owner IN (SELECT owner FROM scope_owners))`\n  : `AND fk.owner IN (SELECT owner FROM scope_owners) AND pk.owner IN (SELECT owner FROM scope_owners)`;\n\nconst query = `\nWITH seed_tables AS (\n${seedSql}\n),\nseed_matches AS (\n  SELECT\n    o.owner AS schema_name,\n    o.object_name AS table_name,\n    MIN(s.seed_order) AS seed_order,\n    LISTAGG(s.seed_raw, ', ') WITHIN GROUP (ORDER BY s.seed_order) AS seed_raw\n  FROM all_objects o\n  JOIN seed_tables s\n    ON o.object_name = s.seed_table\n   AND (s.seed_owner IS NULL OR o.owner = s.seed_owner)\n  WHERE o.object_type = 'TABLE'\n    AND o.object_name NOT LIKE 'BIN$%'\n    AND o.status = 'VALID'\n    ${systemFilterO}\n  GROUP BY o.owner, o.object_name\n),\nnot_found_seeds AS (\n  SELECT\n    s.seed_owner AS schema_name,\n    s.seed_table AS table_name,\n    s.seed_order,\n    s.seed_raw\n  FROM seed_tables s\n  WHERE NOT EXISTS (\n    SELECT 1\n    FROM seed_matches m\n    WHERE m.table_name = s.seed_table\n      AND (s.seed_owner IS NULL OR m.schema_name = s.seed_owner)\n  )\n),\nscope_owners AS (\n  SELECT DISTINCT schema_name AS owner FROM seed_matches\n  ${schemaOwnerScopeUnion}\n),\ntable_info AS (\n  SELECT\n    c.owner AS schema_name,\n    c.table_name,\n    NVL(tc.comments, '') AS table_comment,\n    COUNT(*) AS column_count,\n    SUM(CASE WHEN c.nullable = 'N' THEN 1 ELSE 0 END) AS not_nullable_column_count,\n    MAX(t.num_rows) AS estimated_rows,\n    MAX(t.last_analyzed) AS last_analyzed\n  FROM all_tab_columns c\n  LEFT JOIN all_tab_comments tc\n    ON tc.owner = c.owner\n   AND tc.table_name = c.table_name\n  LEFT JOIN all_tables t\n    ON t.owner = c.owner\n   AND t.table_name = c.table_name\n  WHERE c.owner IN (SELECT owner FROM scope_owners)\n    AND c.table_name NOT LIKE 'BIN$%'\n    ${systemFilterC}\n  GROUP BY c.owner, c.table_name, tc.comments\n),\nrelationships_raw AS (\n  SELECT\n    fk.owner AS child_schema,\n    fk.table_name AS child_table,\n    fk.constraint_name AS fk_name,\n    pk.owner AS parent_schema,\n    pk.table_name AS parent_table,\n    pk.constraint_name AS referenced_constraint_name,\n    LISTAGG(fkc.column_name, ', ') WITHIN GROUP (ORDER BY fkc.position) AS child_columns,\n    LISTAGG(pkc.column_name, ', ') WITHIN GROUP (ORDER BY fkc.position) AS parent_columns,\n    COUNT(*) AS column_count\n  FROM all_constraints fk\n  JOIN all_constraints pk\n    ON pk.owner = fk.r_owner\n   AND pk.constraint_name = fk.r_constraint_name\n  JOIN all_cons_columns fkc\n    ON fkc.owner = fk.owner\n   AND fkc.constraint_name = fk.constraint_name\n   AND fkc.table_name = fk.table_name\n  JOIN all_cons_columns pkc\n    ON pkc.owner = pk.owner\n   AND pkc.constraint_name = pk.constraint_name\n   AND pkc.table_name = pk.table_name\n   AND pkc.position = fkc.position\n  WHERE fk.constraint_type = 'R'\n    ${relationshipWhere}\n    ${systemFilterR}\n  GROUP BY fk.owner, fk.table_name, fk.constraint_name, pk.owner, pk.table_name, pk.constraint_name\n),\nrelationships AS (\n  SELECT * FROM relationships_raw\n  WHERE ROWNUM <= ${maxRelationshipRows}\n),\nfk_count AS (\n  SELECT child_schema AS schema_name, child_table AS table_name, COUNT(DISTINCT fk_name) AS fk_count\n  FROM relationships\n  GROUP BY child_schema, child_table\n),\ncolumn_candidates AS (\n  SELECT * FROM (\n    SELECT\n      c.owner AS schema_name,\n      c.table_name,\n      c.column_name,\n      c.data_type,\n      c.nullable,\n      c.column_id\n    FROM all_tab_columns c\n    WHERE c.owner IN (SELECT owner FROM scope_owners)\n      AND c.table_name NOT LIKE 'BIN$%'\n      AND REGEXP_LIKE(c.column_name, '(^ID$|_ID$|^ID_|_COD$|^COD_|CODIGO|CODE|KEY|CHAVE|SEQ|NUM)', 'i')\n      ${systemFilterC}\n    ORDER BY c.owner, c.table_name, c.column_id\n  ) WHERE ROWNUM <= ${maxColumnCandidateRows}\n)\nSELECT\n  'SEED_INPUT' AS section,\n  s.seed_owner AS schema_name,\n  s.seed_table AS table_name,\n  CAST(NULL AS VARCHAR2(128)) AS related_schema,\n  CAST(NULL AS VARCHAR2(128)) AS related_table,\n  CAST(NULL AS VARCHAR2(30)) AS relationship_type,\n  CAST(NULL AS VARCHAR2(128)) AS constraint_name,\n  CAST(NULL AS VARCHAR2(4000)) AS local_columns,\n  CAST(NULL AS VARCHAR2(4000)) AS referenced_columns,\n  CAST(NULL AS VARCHAR2(128)) AS attribute_name,\n  CAST(NULL AS VARCHAR2(128)) AS attribute_type,\n  CAST(NULL AS VARCHAR2(4000)) AS table_comment,\n  CAST(NULL AS NUMBER) AS column_count,\n  CAST(NULL AS NUMBER) AS not_nullable_column_count,\n  CAST(NULL AS NUMBER) AS estimated_rows,\n  CAST(NULL AS DATE) AS last_analyzed,\n  s.seed_order AS seed_order,\n  s.seed_raw AS seed_raw,\n  CAST(NULL AS NUMBER) AS fk_count\nFROM seed_tables s\nUNION ALL\nSELECT\n  'SEED_MATCH' AS section,\n  m.schema_name,\n  m.table_name,\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(128)),\n  'SEED' AS relationship_type,\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(128)),\n  NVL(t.table_comment, '') AS table_comment,\n  t.column_count,\n  t.not_nullable_column_count,\n  t.estimated_rows,\n  t.last_analyzed,\n  m.seed_order,\n  m.seed_raw,\n  NVL(fkc.fk_count, 0) AS fk_count\nFROM seed_matches m\nLEFT JOIN table_info t ON t.schema_name = m.schema_name AND t.table_name = m.table_name\nLEFT JOIN fk_count fkc ON fkc.schema_name = m.schema_name AND fkc.table_name = m.table_name\nUNION ALL\nSELECT\n  'SEED_NOT_FOUND' AS section,\n  nf.schema_name,\n  nf.table_name,\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(128)),\n  'NOT_FOUND' AS relationship_type,\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS DATE),\n  nf.seed_order,\n  nf.seed_raw,\n  CAST(NULL AS NUMBER)\nFROM not_found_seeds nf\nUNION ALL\nSELECT\n  'TABLE_INFO' AS section,\n  t.schema_name,\n  t.table_name,\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(128)),\n  'TABLE_INFO' AS relationship_type,\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(128)),\n  t.table_comment,\n  t.column_count,\n  t.not_nullable_column_count,\n  t.estimated_rows,\n  t.last_analyzed,\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS VARCHAR2(4000)),\n  NVL(fkc.fk_count, 0) AS fk_count\nFROM table_info t\nLEFT JOIN fk_count fkc ON fkc.schema_name = t.schema_name AND fkc.table_name = t.table_name\nUNION ALL\nSELECT\n  'RELATIONSHIP' AS section,\n  r.child_schema AS schema_name,\n  r.child_table AS table_name,\n  r.parent_schema AS related_schema,\n  r.parent_table AS related_table,\n  'FK_CHILD_TO_PARENT' AS relationship_type,\n  r.fk_name AS constraint_name,\n  r.child_columns AS local_columns,\n  r.parent_columns AS referenced_columns,\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS DATE),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS NUMBER)\nFROM relationships r\nUNION ALL\nSELECT\n  'COLUMN_CANDIDATE' AS section,\n  c.schema_name,\n  c.table_name,\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(128)),\n  'COLUMN_CANDIDATE' AS relationship_type,\n  CAST(NULL AS VARCHAR2(128)),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS VARCHAR2(4000)),\n  c.column_name AS attribute_name,\n  c.data_type AS attribute_type,\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS DATE),\n  CAST(NULL AS NUMBER),\n  CAST(NULL AS VARCHAR2(4000)),\n  CAST(NULL AS NUMBER)\nFROM column_candidates c\n`;\n\nreturn [{ json: { ...cfg, query, seed_tables_normalized: seedRows, query_generated_at: new Date().toISOString() } }];\n"
+      },
+      "id": "f9c7cbd2-0284-4ea4-8a78-27998de947cd",
+      "name": "Montar SQL do mapa relacional",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -864,
+        816
+      ],
+      "notes": "Gera SQL Oracle para listar seeds, relacionamentos FK/PK, metadados de tabelas e candidatas por nome de coluna."
+    },
+    {
+      "parameters": {
+        "operation": "execute",
+        "query": "{{ $json.query }}",
+        "options": {}
+      },
+      "id": "74ace7a1-9007-4774-b484-84d56e783648",
+      "name": "Consultar mapa relacional Oracle",
+      "type": "n8n-nodes-base.oracleDatabase",
+      "typeVersion": 1,
+      "position": [
+        -544,
+        816
+      ],
+      "alwaysOutputData": true,
+      "notes": "Selecione sua credencial Oracle. Este node executa a consulta de metadados relacionais."
+    },
+    {
+      "parameters": {
+        "jsCode": "\nfunction get(row, key) {\n  if (!row) return undefined;\n  if (row[key] !== undefined) return row[key];\n  if (row[key.toUpperCase()] !== undefined) return row[key.toUpperCase()];\n  const compact = key.replace(/_/g, '').toUpperCase();\n  for (const k of Object.keys(row)) {\n    if (k.replace(/_/g, '').toUpperCase() === compact) return row[k];\n  }\n  return undefined;\n}\nfunction clean(v) { return String(v ?? '').trim(); }\nfunction up(v) { return clean(v).toUpperCase(); }\nfunction asBool(v) { return v === true || v === 'true' || v === 'S' || v === 'Y' || v === 1 || v === '1'; }\nfunction intParam(v, fallback, min, max) { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : fallback; }\nfunction key(schema, table) { return `${up(schema)}.${up(table)}`; }\nfunction md(v) { return clean(v).replace(/\\|/g, '\\\\|').replace(/\\r?\\n/g, ' '); }\nfunction escapeJson(v) { return clean(v); }\nfunction baseTokens(table) {\n  const t = up(table);\n  const parts = t.split(/[_$#\\s]+/).filter(Boolean);\n  const tokens = new Set([t, t.replace(/S$/, '')]);\n  for (const p of parts) {\n    if (p.length >= 3) {\n      tokens.add(p);\n      tokens.add(p.replace(/S$/, ''));\n    }\n  }\n  return [...tokens].filter(x => x.length >= 3);\n}\nfunction candidateMatchesSeed(column, seedTable) {\n  const c = up(column);\n  const stem = c.replace(/(^ID_|_ID$|^COD_|_COD$|CODIGO|CODE|KEY|CHAVE|SEQ|NUM)/g, '_');\n  const tokens = baseTokens(seedTable);\n  for (const t of tokens) {\n    if (c === `${t}_ID` || c === `ID_${t}` || c === `${t}ID` || c === `COD_${t}` || c === `${t}_COD` || c.includes(`${t}_ID`) || c.includes(`ID_${t}`) || stem.includes(t)) return true;\n  }\n  return false;\n}\n\nconst cfg = $('Configurar tabelas escolhidas').first().json;\nconst databaseName = clean(cfg.database_name || 'Banco Oracle');\nconst includeParents = asBool(cfg.include_parent_tables);\nconst includeChildren = asBool(cfg.include_child_tables);\nconst includeJunctions = asBool(cfg.include_junction_tables);\nconst includeColumnCandidates = asBool(cfg.include_column_name_candidates);\nconst depth = intParam(cfg.expansion_depth, 2, 1, 5);\nconst maxTablesOutput = intParam(cfg.max_tables_output, 300, 1, 5000);\nconst generatedAt = new Date().toISOString();\n\nconst rows = $input.all().map(i => i.json).filter(r => Object.keys(r || {}).length > 0);\nconst bySection = new Map();\nfor (const r of rows) {\n  const section = up(get(r, 'section'));\n  if (!bySection.has(section)) bySection.set(section, []);\n  bySection.get(section).push(r);\n}\n\nconst seedInputs = (bySection.get('SEED_INPUT') || []).map(r => ({\n  schema: up(get(r, 'schema_name')) || null,\n  table: up(get(r, 'table_name')),\n  raw: clean(get(r, 'seed_raw')),\n  order: Number(get(r, 'seed_order') || 0)\n})).sort((a,b) => a.order - b.order);\n\nconst seedMatches = (bySection.get('SEED_MATCH') || []).map(r => ({\n  schema: up(get(r, 'schema_name')),\n  table: up(get(r, 'table_name')),\n  raw: clean(get(r, 'seed_raw')),\n  key: key(get(r, 'schema_name'), get(r, 'table_name'))\n}));\nconst seedKeys = new Set(seedMatches.map(s => s.key));\n\nconst notFoundSeeds = (bySection.get('SEED_NOT_FOUND') || []).map(r => ({\n  schema: up(get(r, 'schema_name')) || null,\n  table: up(get(r, 'table_name')),\n  raw: clean(get(r, 'seed_raw'))\n}));\n\nconst tableInfo = new Map();\nfor (const r of (bySection.get('TABLE_INFO') || [])) {\n  const k = key(get(r, 'schema_name'), get(r, 'table_name'));\n  tableInfo.set(k, {\n    schema: up(get(r, 'schema_name')),\n    table: up(get(r, 'table_name')),\n    comment: clean(get(r, 'table_comment')),\n    columnCount: Number(get(r, 'column_count') || 0),\n    notNullableColumnCount: Number(get(r, 'not_nullable_column_count') || 0),\n    estimatedRows: get(r, 'estimated_rows') === undefined ? null : Number(get(r, 'estimated_rows') || 0),\n    lastAnalyzed: clean(get(r, 'last_analyzed')),\n    fkCount: Number(get(r, 'fk_count') || 0)\n  });\n}\n\nconst relationships = (bySection.get('RELATIONSHIP') || []).map(r => {\n  const child = key(get(r, 'schema_name'), get(r, 'table_name'));\n  const parent = key(get(r, 'related_schema'), get(r, 'related_table'));\n  return {\n    child,\n    parent,\n    childSchema: up(get(r, 'schema_name')),\n    childTable: up(get(r, 'table_name')),\n    parentSchema: up(get(r, 'related_schema')),\n    parentTable: up(get(r, 'related_table')),\n    constraintName: clean(get(r, 'constraint_name')),\n    childColumns: clean(get(r, 'local_columns')),\n    parentColumns: clean(get(r, 'referenced_columns'))\n  };\n}).filter(r => r.child && r.parent && r.child !== '.' && r.parent !== '.');\n\nconst outgoing = new Map();\nconst incoming = new Map();\nfor (const rel of relationships) {\n  if (!outgoing.has(rel.child)) outgoing.set(rel.child, []);\n  if (!incoming.has(rel.parent)) incoming.set(rel.parent, []);\n  outgoing.get(rel.child).push(rel);\n  incoming.get(rel.parent).push(rel);\n}\n\nconst included = new Map();\nfunction includeTable(k, role, confidence, reason, viaEdge = null, depthValue = 0) {\n  if (!k || k === '.') return;\n  const info = tableInfo.get(k) || {};\n  if (!included.has(k)) {\n    const [schema, table] = k.split('.', 2);\n    included.set(k, {\n      key: k,\n      schema,\n      table,\n      role: role,\n      confidence,\n      minDepth: depthValue,\n      reasons: [],\n      viaEdges: [],\n      tableComment: info.comment || '',\n      columnCount: info.columnCount ?? null,\n      notNullableColumnCount: info.notNullableColumnCount ?? null,\n      estimatedRows: info.estimatedRows ?? null,\n      fkCount: info.fkCount ?? null\n    });\n  }\n  const item = included.get(k);\n  const roleRank = { seed: 5, parent: 4, child: 3, junction: 3, candidate: 1 };\n  if ((roleRank[role] || 0) > (roleRank[item.role] || 0)) item.role = role;\n  const confRank = { alta: 3, media: 2, baixa: 1 };\n  if ((confRank[confidence] || 0) > (confRank[item.confidence] || 0)) item.confidence = confidence;\n  item.minDepth = Math.min(item.minDepth ?? depthValue, depthValue);\n  if (reason && !item.reasons.includes(reason)) item.reasons.push(reason);\n  if (viaEdge) item.viaEdges.push(viaEdge);\n}\n\nfor (const s of seedMatches) includeTable(s.key, 'seed', 'alta', 'Tabela escolhida manualmente', null, 0);\n\nlet frontier = new Set(seedKeys);\nconst traversedEdges = [];\nfor (let d = 1; d <= depth; d++) {\n  const next = new Set();\n  for (const k of frontier) {\n    if (includeParents) {\n      for (const rel of (outgoing.get(k) || [])) {\n        includeTable(rel.parent, 'parent', 'alta', `Pai por FK em nível ${d}: ${rel.childTable}.${rel.childColumns} → ${rel.parentTable}.${rel.parentColumns}`, rel, d);\n        traversedEdges.push({ ...rel, direction: 'parent', depth: d });\n        next.add(rel.parent);\n      }\n    }\n    if (includeChildren) {\n      for (const rel of (incoming.get(k) || [])) {\n        const childFkCount = tableInfo.get(rel.child)?.fkCount ?? 0;\n        const role = childFkCount >= 2 ? 'junction' : 'child';\n        const reasonRole = role === 'junction' ? 'Tabela ponte/associativa' : 'Filha por FK';\n        includeTable(rel.child, role, 'alta', `${reasonRole} em nível ${d}: ${rel.childTable}.${rel.childColumns} → ${rel.parentTable}.${rel.parentColumns}`, rel, d);\n        traversedEdges.push({ ...rel, direction: 'child', depth: d });\n        next.add(rel.child);\n      }\n    }\n  }\n  frontier = next;\n}\n\nif (includeJunctions) {\n  const currentKeys = new Set(included.keys());\n  for (const rel of relationships) {\n    const childInfo = tableInfo.get(rel.child);\n    if (!childInfo || childInfo.fkCount < 2) continue;\n    const relatedToCurrent = currentKeys.has(rel.parent) || currentKeys.has(rel.child);\n    const relatedToSeed = seedKeys.has(rel.parent) || seedKeys.has(rel.child);\n    if (relatedToCurrent || relatedToSeed) {\n      includeTable(rel.child, 'junction', 'alta', `Tabela com ${childInfo.fkCount} FKs; provável tabela ponte associada ao escopo`, rel, 1);\n    }\n  }\n}\n\nconst columnCandidateRows = (bySection.get('COLUMN_CANDIDATE') || []).map(r => ({\n  schema: up(get(r, 'schema_name')),\n  table: up(get(r, 'table_name')),\n  key: key(get(r, 'schema_name'), get(r, 'table_name')),\n  column: up(get(r, 'attribute_name')),\n  type: clean(get(r, 'attribute_type'))\n}));\n\nconst candidateLinks = [];\nif (includeColumnCandidates) {\n  for (const seed of seedMatches) {\n    for (const c of columnCandidateRows) {\n      if (included.has(c.key)) continue;\n      if (c.key === seed.key) continue;\n      if (candidateMatchesSeed(c.column, seed.table)) {\n        const info = tableInfo.get(c.key) || {};\n        const reason = `Possível relação por nome de coluna: ${c.table}.${c.column} parece apontar para ${seed.table}. Validar, pois não há FK formal encontrada.`;\n        includeTable(c.key, 'candidate', 'baixa', reason, null, depth + 1);\n        candidateLinks.push({ from: c.key, column: c.column, to: seed.key, reason });\n      }\n    }\n  }\n}\n\nlet includedTables = [...included.values()];\nconst roleOrder = { seed: 0, parent: 1, junction: 2, child: 3, candidate: 4 };\nincludedTables.sort((a,b) => (roleOrder[a.role] ?? 9) - (roleOrder[b.role] ?? 9) || a.minDepth - b.minDepth || a.key.localeCompare(b.key));\nif (includedTables.length > maxTablesOutput) includedTables = includedTables.slice(0, maxTablesOutput);\n\nconst includedSet = new Set(includedTables.map(t => t.key));\nconst relevantEdges = relationships.filter(r => includedSet.has(r.child) && includedSet.has(r.parent));\n\nconst ambiguousInputs = [];\nfor (const seedInput of seedInputs.filter(s => !s.schema)) {\n  const matches = seedMatches.filter(m => m.table === seedInput.table);\n  if (matches.length > 1) ambiguousInputs.push({ table: seedInput.table, matches: matches.map(m => m.key) });\n}\n\nconst pasteIntoWorkflow2 = includedTables\n  .filter(t => t.role !== 'candidate' || asBool(cfg.include_low_confidence_candidates_in_output))\n  .map(t => t.key)\n  .join('\\n');\n\nconst exactScopeOnly = includedTables\n  .filter(t => t.confidence === 'alta' || t.confidence === 'media')\n  .map(t => t.key)\n  .join('\\n');\n\nconst summary = {\n  selectedSeedCount: seedInputs.length,\n  matchedSeedCount: seedMatches.length,\n  notFoundSeedCount: notFoundSeeds.length,\n  includedTableCount: includedTables.length,\n  formalRelationshipCount: relevantEdges.length,\n  lowConfidenceCandidateCount: includedTables.filter(t => t.confidence === 'baixa').length,\n  expansionDepth: depth\n};\n\nlet markdown = `# Escopo recomendado para README — ${md(databaseName)}\\n\\n`;\nmarkdown += `Mapeamento intermediário gerado em ${generatedAt}.\\n\\n`;\nmarkdown += `Este arquivo serve para validar se as tabelas escolhidas manualmente estão acompanhadas das tabelas relacionadas necessárias para produzir um README de qualidade.\\n\\n`;\nmarkdown += `## Resumo\\n\\n`;\nmarkdown += `| Métrica | Quantidade |\\n|---|---:|\\n`;\nmarkdown += `| Tabelas informadas | ${summary.selectedSeedCount} |\\n`;\nmarkdown += `| Tabelas encontradas | ${summary.matchedSeedCount} |\\n`;\nmarkdown += `| Tabelas não encontradas | ${summary.notFoundSeedCount} |\\n`;\nmarkdown += `| Tabelas recomendadas no escopo | ${summary.includedTableCount} |\\n`;\nmarkdown += `| Relações formais FK/PK no escopo | ${summary.formalRelationshipCount} |\\n`;\nmarkdown += `| Candidatas por nome de coluna, sem FK formal | ${summary.lowConfidenceCandidateCount} |\\n\\n`;\n\nmarkdown += `## Tabelas escolhidas e encontradas\\n\\n`;\nmarkdown += `| Entrada | Tabela resolvida | Status |\\n|---|---|---|\\n`;\nfor (const s of seedInputs) {\n  const matches = seedMatches.filter(m => m.table === s.table && (!s.schema || m.schema === s.schema));\n  if (matches.length === 0) markdown += `| ${md(s.raw)} | — | Não encontrada |\\n`;\n  else for (const m of matches) markdown += `| ${md(s.raw)} | ${md(m.key)} | Encontrada |\\n`;\n}\nmarkdown += `\\n`;\n\nif (ambiguousInputs.length) {\n  markdown += `## Atenção — entradas ambíguas\\n\\n`;\n  markdown += `As tabelas abaixo foram informadas sem schema e apareceram em mais de um schema. Recomendo preencher como SCHEMA.TABELA.\\n\\n`;\n  markdown += `| Tabela | Possíveis matches |\\n|---|---|\\n`;\n  for (const a of ambiguousInputs) markdown += `| ${md(a.table)} | ${md(a.matches.join(', '))} |\\n`;\n  markdown += `\\n`;\n}\n\nif (notFoundSeeds.length) {\n  markdown += `## Atenção — tabelas não encontradas\\n\\n`;\n  markdown += `| Entrada | Schema esperado | Tabela |\\n|---|---|---|\\n`;\n  for (const nf of notFoundSeeds) markdown += `| ${md(nf.raw)} | ${md(nf.schema || '')} | ${md(nf.table)} |\\n`;\n  markdown += `\\n`;\n}\n\nmarkdown += `## Escopo recomendado para o workflow de README\\n\\n`;\nmarkdown += `| Schema | Tabela | Papel | Confiança | Nível | Colunas | Colunas não nulas por definição | Motivo |\\n`;\nmarkdown += `|---|---|---|---|---:|---:|---:|---|\\n`;\nfor (const t of includedTables) {\n  markdown += `| ${md(t.schema)} | ${md(t.table)} | ${md(t.role)} | ${md(t.confidence)} | ${t.minDepth} | ${t.columnCount ?? ''} | ${t.notNullableColumnCount ?? ''} | ${md(t.reasons.join(' / '))} |\\n`;\n}\nmarkdown += `\\n`;\n\nmarkdown += `## Relações formais encontradas no escopo\\n\\n`;\nmarkdown += `| Tabela filha | Colunas filhas | Tabela pai | Colunas pai | Constraint |\\n`;\nmarkdown += `|---|---|---|---|---|\\n`;\nif (!relevantEdges.length) {\n  markdown += `| — | — | — | — | Nenhuma FK formal encontrada entre as tabelas do escopo |\\n`;\n} else {\n  const seenEdges = new Set();\n  for (const e of relevantEdges.sort((a,b) => `${a.child}.${a.parent}.${a.constraintName}`.localeCompare(`${b.child}.${b.parent}.${b.constraintName}`))) {\n    const edgeKey = `${e.child}|${e.parent}|${e.constraintName}`;\n    if (seenEdges.has(edgeKey)) continue;\n    seenEdges.add(edgeKey);\n    markdown += `| ${md(e.child)} | ${md(e.childColumns)} | ${md(e.parent)} | ${md(e.parentColumns)} | ${md(e.constraintName)} |\\n`;\n  }\n}\nmarkdown += `\\n`;\n\nif (candidateLinks.length) {\n  markdown += `## Candidatas sem FK formal — validar manualmente\\n\\n`;\n  markdown += `Estas tabelas entraram por semelhança de nome de coluna. Elas ajudam a não perder contexto, mas não devem ser tratadas como relacionamento confirmado.\\n\\n`;\n  markdown += `| Tabela candidata | Coluna | Possível tabela referenciada |\\n|---|---|---|\\n`;\n  for (const c of candidateLinks.slice(0, 200)) markdown += `| ${md(c.from)} | ${md(c.column)} | ${md(c.to)} |\\n`;\n  markdown += `\\n`;\n}\n\nmarkdown += `## Valor para colar no workflow 2\\n\\n`;\nmarkdown += `Use esta lista no parâmetro de tabelas escolhidas do workflow que gera o README com IA.\\n\\n`;\nmarkdown += `\\`\\`\\`text\\n${pasteIntoWorkflow2}\\n\\`\\`\\`\\n\\n`;\n\nif (summary.lowConfidenceCandidateCount > 0) {\n  markdown += `## Versão conservadora, sem candidatas de baixa confiança\\n\\n`;\n  markdown += `\\`\\`\\`text\\n${exactScopeOnly}\\n\\`\\`\\`\\n\\n`;\n}\n\nmarkdown += `## Critério usado\\n\\n`;\nmarkdown += `1. Mantém todas as tabelas escolhidas manualmente.\\n`;\nmarkdown += `2. Inclui tabelas pai referenciadas por FK das escolhidas.\\n`;\nmarkdown += `3. Inclui tabelas filhas que apontam para as escolhidas.\\n`;\nmarkdown += `4. Marca como tabela ponte quando uma tabela filha tem duas ou mais FKs.\\n`;\nmarkdown += `5. Opcionalmente sugere candidatas por nome de coluna, mas com baixa confiança quando não existe FK formal.\\n`;\n\nconst result = {\n  database: databaseName,\n  generatedAt,\n  config: {\n    expansionDepth: depth,\n    includeParents,\n    includeChildren,\n    includeJunctions,\n    includeColumnCandidates\n  },\n  summary,\n  seedInputs,\n  seedMatches,\n  notFoundSeeds,\n  ambiguousInputs,\n  includedTables,\n  relationshipEdges: relevantEdges,\n  candidateLinks,\n  pasteIntoWorkflow2,\n  exactScopeOnly\n};\n\nconst date = generatedAt.slice(0,10);\nreturn [{\n  json: {\n    ...result,\n    markdown,\n    fileNameMarkdown: `escopo_relacional_oracle_${date}.md`,\n    fileNameJson: `escopo_relacional_oracle_${date}.json`\n  },\n  binary: {\n    markdown: {\n      data: Buffer.from(markdown, 'utf8').toString('base64'),\n      mimeType: 'text/markdown',\n      fileName: `escopo_relacional_oracle_${date}.md`\n    },\n    jsonFile: {\n      data: Buffer.from(JSON.stringify(result, null, 2), 'utf8').toString('base64'),\n      mimeType: 'application/json',\n      fileName: `escopo_relacional_oracle_${date}.json`\n    }\n  }\n}];\n"
+      },
+      "id": "e5dd978b-6856-4b96-a569-878f6e370043",
+      "name": "Expandir escopo e gerar arquivos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -224,
+        816
+      ],
+      "notes": "Expande as tabelas escolhidas por relações FK/PK e gera Markdown + JSON para usar antes do workflow de README com IA."
+    },
+    {
+      "parameters": {
+        "content": "## Leitura do resultado\n\n- **seed**: tabela escolhida por você.\n- **parent**: tabela pai referenciada por FK. Normalmente entra no README.\n- **child**: tabela filha que aponta para uma tabela escolhida. Pode ser essencial para entender uso operacional.\n- **junction**: provável tabela ponte/associativa. Alta prioridade em modelos normalizados.\n- **candidate**: inferida por nome de coluna, sem FK formal. Validar manualmente.\n\nCole `pasteIntoWorkflow2` no fluxo que gera o README com IA.",
+        "height": 400,
+        "width": 620
+      },
+      "id": "ae18a097-d510-42f4-9c02-6e5761b47d90",
+      "name": "Como interpretar a saída",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -432,
+        512
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst inputItems = $input.all();\nconst cfg = inputItems[0].json;\n\nfunction asBool(value) {\n  return value === true || value === 'true' || value === 'S' || value === 'Y' || value === 1 || value === '1';\n}\nfunction clean(value) { return String(value ?? '').trim(); }\nfunction sqlString(value) { return clean(value).replace(/'/g, \"''\"); }\nfunction positiveInt(value, fallback, min, max) {\n  const n = parseInt(value, 10);\n  if (!Number.isFinite(n) || n < min) return fallback;\n  return Math.min(n, max);\n}\nfunction parseSelectedTables(raw) {\n  return clean(raw)\n    .split(/[\\n,;]+/)\n    .map(x => x.replace(/--.*$/g, '').replace(/#.*$/g, '').trim())\n    .filter(Boolean)\n    .map(x => x.replace(/\"/g, '').toUpperCase())\n    .map(x => {\n      const parts = x.split('.').map(p => p.trim()).filter(Boolean);\n      if (parts.length === 1) return { owner: null, table: parts[0], raw: x };\n      return { owner: parts[0], table: parts[1], raw: x };\n    });\n}\n\nconst schemaOwnerDefault = clean(cfg.schema_owner_default).toUpperCase();\nconst selected = parseSelectedTables(cfg.selected_tables);\nif (selected.length === 0) {\n  throw new Error('Preencha selected_tables com pelo menos uma tabela. Exemplo: MEU_SCHEMA.CLIENTES');\n}\n\nconst includeViews = asBool(cfg.include_views);\nconst includeMViews = asBool(cfg.include_materialized_views);\nconst excludeSystem = asBool(cfg.exclude_oracle_system_schemas);\nconst sampleRows = positiveInt(cfg.sample_rows, 150, 1, 1000);\nconst maxExamples = positiveInt(cfg.max_example_values_per_column, 10, 1, 30);\nconst maxEntities = Math.min(selected.length + 20, 1000);\n\nconst objectTypes = [`'TABLE'`];\nif (includeViews) objectTypes.push(`'VIEW'`);\nif (includeMViews) objectTypes.push(`'MATERIALIZED VIEW'`);\n\nconst systemSchemas = [\n  'SYS','SYSTEM','XDB','WMSYS','ORDSYS','MDSYS','CTXSYS','DBSNMP','OUTLN','AUDSYS','OJVMSYS','GSMADMIN_INTERNAL',\n  'APPQOSSYS','DVSYS','LBACSYS','REMOTE_SCHEDULER_AGENT','XS$NULL','ANONYMOUS','ORDDATA','OLAPSYS','SI_INFORMTN_SCHEMA',\n  'DIP','ORACLE_OCM','SYSMAN','APEX_030200','APEX_040000','APEX_050000','APEX_180200','APEX_190100','APEX_PUBLIC_USER',\n  'FLOWS_FILES','MDDATA','SPATIAL_CSW_ADMIN_USR','SPATIAL_WFS_ADMIN_USR','GGSYS','GSMCATUSER','GSMUSER','DVF','DGPDB_INT'\n];\n\nconst conditions = [];\nfor (const s of selected) {\n  if (s.owner) {\n    conditions.push(`(o.owner = '${sqlString(s.owner)}' AND o.object_name = '${sqlString(s.table)}')`);\n  } else if (schemaOwnerDefault) {\n    conditions.push(`(o.owner = '${sqlString(schemaOwnerDefault)}' AND o.object_name = '${sqlString(s.table)}')`);\n  } else {\n    conditions.push(`(o.object_name = '${sqlString(s.table)}')`);\n  }\n}\nconst selectedFilter = `AND (${conditions.join(' OR ')})`;\nconst systemFilter = excludeSystem ? `AND o.owner NOT IN (${systemSchemas.map(s => `'${s}'`).join(',')})` : '';\n\nconst query = `\nWITH object_base AS (\n  SELECT *\n  FROM (\n    SELECT\n      o.owner,\n      o.object_name AS table_name,\n      o.object_type,\n      tc.comments AS table_comment,\n      TO_NUMBER(EXTRACTVALUE(\n        DBMS_XMLGEN.GETXMLTYPE(\n          'SELECT COUNT(*) AS CNT FROM (SELECT 1 FROM \"' || REPLACE(o.owner, '\"', '\"\"') || '\".\"' || REPLACE(o.object_name, '\"', '\"\"') || '\" WHERE ROWNUM <= ${sampleRows})'\n        ),\n        '/ROWSET/ROW/CNT'\n      )) AS sample_row_count\n    FROM all_objects o\n    LEFT JOIN all_tab_comments tc\n      ON tc.owner = o.owner\n     AND tc.table_name = o.object_name\n    WHERE o.object_type IN (${objectTypes.join(',')})\n      AND o.status = 'VALID'\n      ${selectedFilter}\n      ${systemFilter}\n    ORDER BY o.owner, o.object_name\n  )\n  WHERE ROWNUM <= ${maxEntities}\n),\npk_cols AS (\n  SELECT ac.owner, acc.table_name, acc.column_name, 'S' AS is_primary_key\n  FROM all_constraints ac\n  JOIN all_cons_columns acc\n    ON acc.owner = ac.owner\n   AND acc.constraint_name = ac.constraint_name\n  WHERE ac.constraint_type = 'P'\n),\nfk_cols AS (\n  SELECT\n    ac.owner,\n    acc.table_name,\n    acc.column_name,\n    rac.owner AS referenced_owner,\n    rac.table_name AS referenced_table,\n    rac.column_name AS referenced_column\n  FROM all_constraints ac\n  JOIN all_cons_columns acc\n    ON acc.owner = ac.owner\n   AND acc.constraint_name = ac.constraint_name\n  JOIN all_constraints rc\n    ON rc.owner = ac.r_owner\n   AND rc.constraint_name = ac.r_constraint_name\n  JOIN all_cons_columns rac\n    ON rac.owner = rc.owner\n   AND rac.constraint_name = rc.constraint_name\n   AND rac.position = acc.position\n  WHERE ac.constraint_type = 'R'\n),\ncolumn_base AS (\n  SELECT\n    ob.owner,\n    ob.table_name,\n    ob.object_type,\n    ob.table_comment,\n    ob.sample_row_count,\n    c.column_id,\n    c.column_name,\n    c.data_type,\n    c.data_length,\n    c.data_precision,\n    c.data_scale,\n    c.nullable,\n    cc.comments AS column_comment,\n    NVL(pk.is_primary_key, 'N') AS is_primary_key,\n    CASE WHEN fk.referenced_table IS NOT NULL THEN 'S' ELSE 'N' END AS is_foreign_key,\n    fk.referenced_owner,\n    fk.referenced_table,\n    fk.referenced_column,\n    '\"' || REPLACE(ob.owner, '\"', '\"\"') || '\".\"' || REPLACE(ob.table_name, '\"', '\"\"') || '\"' AS q_table,\n    '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' AS q_column,\n    CASE\n      WHEN c.data_type IN ('DATE') THEN 'TO_CHAR(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || ', ''YYYY-MM-DD HH24:MI:SS'')'\n      WHEN c.data_type LIKE 'TIMESTAMP%' THEN 'TO_CHAR(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || ', ''YYYY-MM-DD HH24:MI:SS.FF'')'\n      WHEN c.data_type IN ('CLOB', 'NCLOB') THEN 'DBMS_LOB.SUBSTR(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || ', 120, 1)'\n      WHEN c.data_type IN ('BLOB', 'BFILE', 'LONG RAW') THEN '''[valor binário não exibido]'''\n      WHEN c.data_type = 'RAW' THEN 'RAWTOHEX(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || ')'\n      ELSE 'SUBSTR(TO_CHAR(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || '), 1, 120)'\n    END AS value_expr\n  FROM object_base ob\n  JOIN all_tab_columns c\n    ON c.owner = ob.owner\n   AND c.table_name = ob.table_name\n  LEFT JOIN all_col_comments cc\n    ON cc.owner = c.owner\n   AND cc.table_name = c.table_name\n   AND cc.column_name = c.column_name\n  LEFT JOIN pk_cols pk\n    ON pk.owner = c.owner\n   AND pk.table_name = c.table_name\n   AND pk.column_name = c.column_name\n  LEFT JOIN fk_cols fk\n    ON fk.owner = c.owner\n   AND fk.table_name = c.table_name\n   AND fk.column_name = c.column_name\n  WHERE c.data_type NOT IN ('LONG')\n),\nprofiled AS (\n  SELECT\n    cb.owner,\n    cb.table_name,\n    cb.object_type,\n    cb.table_comment,\n    cb.sample_row_count,\n    cb.column_id,\n    cb.column_name,\n    cb.data_type,\n    cb.data_length,\n    cb.data_precision,\n    cb.data_scale,\n    cb.nullable,\n    cb.column_comment,\n    cb.is_primary_key,\n    cb.is_foreign_key,\n    cb.referenced_owner,\n    cb.referenced_table,\n    cb.referenced_column,\n    TO_NUMBER(EXTRACTVALUE(\n      DBMS_XMLGEN.GETXMLTYPE(\n        'SELECT COUNT(*) AS CNT FROM (SELECT 1 FROM ' || cb.q_table || ' WHERE ROWNUM <= ${sampleRows} AND ' || cb.q_column || ' IS NOT NULL)'\n      ),\n      '/ROWSET/ROW/CNT'\n    )) AS non_null_count_sample,\n    EXTRACTVALUE(\n      DBMS_XMLGEN.GETXMLTYPE(\n        'SELECT LISTAGG(V, '' | '') WITHIN GROUP (ORDER BY V) AS VALS FROM (SELECT DISTINCT ' || cb.value_expr || ' AS V FROM ' || cb.q_table || ' WHERE ROWNUM <= ${sampleRows} AND ' || cb.q_column || ' IS NOT NULL AND ROWNUM <= ${maxExamples}) WHERE V IS NOT NULL'\n      ),\n      '/ROWSET/ROW/VALS'\n    ) AS sample_values\n  FROM column_base cb\n)\nSELECT\n  owner,\n  table_name,\n  object_type,\n  table_comment,\n  sample_row_count,\n  column_id,\n  column_name,\n  data_type,\n  data_length,\n  data_precision,\n  data_scale,\n  nullable,\n  column_comment,\n  is_primary_key,\n  is_foreign_key,\n  referenced_owner,\n  referenced_table,\n  referenced_column,\n  non_null_count_sample,\n  sample_values\nFROM profiled\nWHERE non_null_count_sample > 0\nORDER BY owner, table_name, column_id\n`;\n\nreturn [{\n  json: {\n    ...cfg,\n    query,\n    selected_tables_parsed: selected,\n    generated_query_at: new Date().toISOString(),\n    effective_sample_rows: sampleRows,\n    effective_max_examples: maxExamples,\n  }\n}];\n"
+      },
+      "id": "9c3c9240-0c0f-4f52-ac04-558402db8ae2",
+      "name": "Montar SQL - tabelas escolhidas",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -800,
+        1360
+      ],
+      "notes": "Monta SQL apenas para as tabelas informadas em selected_tables."
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Consultar perfil + amostras Oracle": {
+      "main": [
+        [
+          {
+            "node": "Preparar prompts por entidade",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar prompts por entidade": {
+      "main": [
+        [
+          {
+            "node": "IA - inferir descrições",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IA - inferir descrições": {
+      "main": [
+        [
+          {
+            "node": "Gerar README + arquivos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configurar parâmetros1": {
+      "main": [
+        [
+          {
+            "node": "Montar SQL - tabelas escolhidas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Executar manualmente": {
+      "main": [
+        [
+          {
+            "node": "Configurar parâmetros1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configurar parâmetros": {
+      "main": [
+        [
+          {
+            "node": "Montar SQL - inventario ampliado",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Montar SQL - inventario ampliado": {
+      "main": [
+        [
+          {
+            "node": "Consultar inventario Oracle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Consultar inventario Oracle": {
+      "main": [
+        [
+          {
+            "node": "Gerar arquivos do inventario",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configurar tabelas escolhidas": {
+      "main": [
+        [
+          {
+            "node": "Montar SQL do mapa relacional",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Montar SQL do mapa relacional": {
+      "main": [
+        [
+          {
+            "node": "Consultar mapa relacional Oracle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Consultar mapa relacional Oracle": {
+      "main": [
+        [
+          {
+            "node": "Expandir escopo e gerar arquivos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Montar SQL - tabelas escolhidas": {
+      "main": [
+        [
+          {
+            "node": "Consultar perfil + amostras Oracle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "nodeGroups": []
+}

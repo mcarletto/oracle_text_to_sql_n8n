@@ -1,0 +1,297 @@
+{
+  "name": "Oracle | Relational Scope and Data Dictionary",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 02 — Documentar tabelas escolhidas com IA\n\nEste workflow documenta **somente** as tabelas informadas em `selected_tables`.\n\nEle é mais rápido e controlável que varrer o banco inteiro. Para cada tabela selecionada, ele:\n\n1. lê metadados Oracle;\n2. analisa até 150 linhas;\n3. mantém apenas colunas com pelo menos 1 valor não nulo na amostra;\n4. envia evidências para IA inferir descrições;\n5. gera um `README.md` no padrão do exemplo enviado.\n\n### Segurança\nO workflow envia amostras para IA. Evite tabelas com dados sensíveis ou masque antes, se necessário.",
+        "height": 600,
+        "width": 650,
+        "color": 4
+      },
+      "id": "9790edc8-9b4c-4f81-8666-31a10b7171a8",
+      "name": "README - 02 Documentar selecionadas",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1488,
+        1728
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Campo `selected_tables`\n\nUse preferencialmente o formato completo:\n\n```text\nSCHEMA.TABELA_1\nSCHEMA.TABELA_2\n```\n\nTambém aceita vírgula ou ponto-e-vírgula.\n\nSe você informar apenas `TABELA_1`, o workflow usa `schema_owner_default` se estiver preenchido. Se não estiver, pode haver ambiguidade caso existam tabelas com o mesmo nome em schemas diferentes.",
+        "height": 440,
+        "width": 560,
+        "color": 4
+      },
+      "id": "ef8ebf37-4f5b-45f7-96d6-fa889821b9d2",
+      "name": "Formato de selected_tables",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -672,
+        1728
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nfunction clean(value) { return String(value ?? '').trim(); }\nfunction md(value) { return clean(value).replace(/\\|/g, '\\\\|').replace(/\\r?\\n/g, ' '); }\nfunction extractText(response) {\n  if (!response) return '';\n  if (typeof response.output_text === 'string') return response.output_text;\n  if (typeof response.text === 'string') return response.text;\n  if (Array.isArray(response.output)) {\n    const chunks = [];\n    for (const out of response.output) {\n      if (Array.isArray(out.content)) {\n        for (const c of out.content) {\n          if (typeof c.text === 'string') chunks.push(c.text);\n          if (typeof c.output_text === 'string') chunks.push(c.output_text);\n        }\n      }\n    }\n    return chunks.join('\\n').trim();\n  }\n  return '';\n}\nfunction parseJsonText(text) {\n  let t = clean(text);\n  t = t.replace(/^```json\\s*/i, '').replace(/^```\\s*/i, '').replace(/```$/i, '').trim();\n  return JSON.parse(t);\n}\n\nconst cfg = $('Configure Parameters').first().json;\nconst responses = $input.all().map(i => i.json);\nconst docs = [];\nconst parseWarnings = [];\n\nfor (const r of responses) {\n  try {\n    const text = extractText(r);\n    if (!text) throw new Error('Resposta sem output_text.');\n    const parsed = parseJsonText(text);\n    parsed.attributes = Array.isArray(parsed.attributes) ? parsed.attributes : [];\n    parsed.warnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];\n    docs.push(parsed);\n  } catch (e) {\n    parseWarnings.push(`Falha ao interpretar resposta da IA: ${e.message}`);\n  }\n}\n\ndocs.sort((a,b) => clean(a.entity_name).localeCompare(clean(b.entity_name), 'pt-BR'));\nconst generatedAt = new Date().toISOString();\nconst datePart = generatedAt.slice(0,10);\nconst databaseName = clean(cfg.database_name || 'Banco Oracle');\nconst sampleRows = Number(cfg.sample_rows || 150);\nlet totalAttributes = 0;\nfor (const d of docs) totalAttributes += d.attributes.length;\n\nconst lines = [];\nlines.push(`# ${databaseName} — Extração de Dados Operacionais`);\nlines.push('');\nlines.push(`Documentação automática gerada em ${generatedAt}.`);\nlines.push(`As descrições foram inferidas por IA a partir dos metadados Oracle, comentários cadastrados, chaves e amostra de até ${sampleRows} linhas por entidade.`);\nlines.push('Foram mantidos apenas atributos com pelo menos um valor não nulo na amostra analisada.');\nlines.push('');\nlines.push('Dúvidas sobre o significado final das entidades e campos devem ser validadas com o time responsável pelo sistema de origem.');\nlines.push('');\nlines.push('---');\nlines.push('');\nlines.push('## Entidades disponíveis');\nlines.push('');\nfor (const d of docs) {\n  lines.push(`### ${md(d.entity_name)}`);\n  lines.push(md(d.entity_description || cfg.empty_or_uncertain_text));\n  lines.push('');\n  lines.push('| Campo | Descrição |');\n  lines.push('|-------|-----------|');\n  for (const a of d.attributes) {\n    lines.push(`| ${md(a.field)} | ${md(a.description || cfg.empty_or_uncertain_text)} |`);\n  }\n  if (d.warnings && d.warnings.length) {\n    lines.push('');\n    lines.push('Observações de validação:');\n    for (const w of d.warnings) lines.push(`- ${md(w)}`);\n  }\n  lines.push('');\n  lines.push('---');\n  lines.push('');\n}\nif (parseWarnings.length) {\n  lines.push('## Alertas técnicos');\n  lines.push('');\n  for (const w of parseWarnings) lines.push(`- ${md(w)}`);\n  lines.push('');\n}\n\nconst readme = lines.join('\\n');\nconst jsonOut = {\n  database: databaseName,\n  generatedAt,\n  sampleRows,\n  selectedTables: clean(cfg.selected_tables).split(/[\\n,;]+/).map(x => x.trim()).filter(Boolean),\n  summary: { entityCount: docs.length, attributeCount: totalAttributes, parseWarningCount: parseWarnings.length },\n  entities: docs,\n  parseWarnings\n};\nconst readmeFileName = `README_oracle_dicionario_${datePart}.md`;\nconst jsonFileName = `dicionario_oracle_${datePart}.json`;\nreturn [{\n  json: { databaseName, generatedAt, totalEntities: docs.length, totalAttributes, readme, dicionarioDados: jsonOut, readmeFileName, jsonFileName, parseWarnings },\n  binary: {\n    readme: { data: Buffer.from(readme, 'utf8').toString('base64'), mimeType: 'text/markdown', fileName: readmeFileName },\n    json: { data: Buffer.from(JSON.stringify(jsonOut, null, 2), 'utf8').toString('base64'), mimeType: 'application/json', fileName: jsonFileName }\n  }\n}];\n"
+      },
+      "id": "0a8b3d96-2b57-49e8-ad72-355b42ffba08",
+      "name": "Generate Data Dicionary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        320,
+        1360
+      ],
+      "notes": "Gera README.md e JSON final."
+    },
+    {
+      "parameters": {},
+      "id": "81a8457a-1b30-4be5-a6cb-630a59fdb0bc",
+      "name": "Start",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1280,
+        1360
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c0dbd698-a121-401d-afae-6c2a81e1b44a",
+              "name": "database_name",
+              "value": "Banco Oracle",
+              "type": "string"
+            },
+            {
+              "id": "87957d12-94b7-474a-aea8-13c4b5453d82",
+              "name": "selected_tables",
+              "value": "SEU_SCHEMA.EXEMPLO_TABELA_1\nSEU_SCHEMA.EXEMPLO_TABELA_2",
+              "type": "string"
+            },
+            {
+              "id": "143ec25a-d9ae-452f-84f6-634052521acc",
+              "name": "schema_owner_default",
+              "value": "SEU_SCHEMA",
+              "type": "string"
+            },
+            {
+              "id": "9e075133-57dd-492d-ba3d-a375fba2ce51",
+              "name": "include_views",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "b7312847-b28b-4bb1-8cbf-a337749d951f",
+              "name": "include_materialized_views",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "ea9562a7-639b-4d6d-86f2-ccfb44d03cac",
+              "name": "exclude_oracle_system_schemas",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "74b1e2de-e669-48f7-8a51-fdb7d281ef3b",
+              "name": "sample_rows",
+              "value": 150,
+              "type": "number"
+            },
+            {
+              "id": "5b657aa4-ec30-41db-880d-fc21c750d396",
+              "name": "max_example_values_per_column",
+              "value": 10,
+              "type": "number"
+            },
+            {
+              "id": "ca1ce138-adcf-4299-8110-11878ad4cd14",
+              "name": "openai_model",
+              "value": "gpt-4.1-mini",
+              "type": "string"
+            },
+            {
+              "id": "4dc614b0-6349-4f1d-af26-29972ff67bd9",
+              "name": "openai_api_key",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "a8563c78-5a64-454d-85a8-2c0e110358a3",
+              "name": "business_context",
+              "value": "Contexto demonstrativo: dados sintéticos de um ERP Oracle.",
+              "type": "string"
+            },
+            {
+              "id": "1f6c234f-afaa-4a76-b152-5083e7d4889e",
+              "name": "empty_or_uncertain_text",
+              "value": "Descrição a validar com o time responsável.",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "468bf053-9a6c-4e21-a8b4-95528645dd9d",
+      "name": "Configure Parameters",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1056,
+        1360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst inputItems = $input.all();\nconst cfg = inputItems[0].json;\n\nfunction asBool(value) {\n  return value === true || value === 'true' || value === 'S' || value === 'Y' || value === 1 || value === '1';\n}\nfunction clean(value) { return String(value ?? '').trim(); }\nfunction sqlString(value) { return clean(value).replace(/'/g, \"''\"); }\nfunction positiveInt(value, fallback, min, max) {\n  const n = parseInt(value, 10);\n  if (!Number.isFinite(n) || n < min) return fallback;\n  return Math.min(n, max);\n}\nfunction parseSelectedTables(raw) {\n  return clean(raw)\n    .split(/[\\n,;]+/)\n    .map(x => x.replace(/--.*$/g, '').replace(/#.*$/g, '').trim())\n    .filter(Boolean)\n    .map(x => x.replace(/\"/g, '').toUpperCase())\n    .map(x => {\n      const parts = x.split('.').map(p => p.trim()).filter(Boolean);\n      if (parts.length === 1) return { owner: null, table: parts[0], raw: x };\n      return { owner: parts[0], table: parts[1], raw: x };\n    });\n}\n\nconst schemaOwnerDefault = clean(cfg.schema_owner_default).toUpperCase();\nconst selected = parseSelectedTables(cfg.selected_tables);\nif (selected.length === 0) {\n  throw new Error('Preencha selected_tables com pelo menos uma tabela. Exemplo: MEU_SCHEMA.CLIENTES');\n}\n\nconst includeViews = asBool(cfg.include_views);\nconst includeMViews = asBool(cfg.include_materialized_views);\nconst excludeSystem = asBool(cfg.exclude_oracle_system_schemas);\nconst sampleRows = positiveInt(cfg.sample_rows, 150, 1, 1000);\nconst maxExamples = positiveInt(cfg.max_example_values_per_column, 10, 1, 30);\nconst maxEntities = Math.min(selected.length + 20, 1000);\n\nconst objectTypes = [`'TABLE'`];\nif (includeViews) objectTypes.push(`'VIEW'`);\nif (includeMViews) objectTypes.push(`'MATERIALIZED VIEW'`);\n\nconst systemSchemas = [\n  'SYS','SYSTEM','XDB','WMSYS','ORDSYS','MDSYS','CTXSYS','DBSNMP','OUTLN','AUDSYS','OJVMSYS','GSMADMIN_INTERNAL',\n  'APPQOSSYS','DVSYS','LBACSYS','REMOTE_SCHEDULER_AGENT','XS$NULL','ANONYMOUS','ORDDATA','OLAPSYS','SI_INFORMTN_SCHEMA',\n  'DIP','ORACLE_OCM','SYSMAN','APEX_030200','APEX_040000','APEX_050000','APEX_180200','APEX_190100','APEX_PUBLIC_USER',\n  'FLOWS_FILES','MDDATA','SPATIAL_CSW_ADMIN_USR','SPATIAL_WFS_ADMIN_USR','GGSYS','GSMCATUSER','GSMUSER','DVF','DGPDB_INT'\n];\n\nconst conditions = [];\nfor (const s of selected) {\n  if (s.owner) {\n    conditions.push(`(o.owner = '${sqlString(s.owner)}' AND o.object_name = '${sqlString(s.table)}')`);\n  } else if (schemaOwnerDefault) {\n    conditions.push(`(o.owner = '${sqlString(schemaOwnerDefault)}' AND o.object_name = '${sqlString(s.table)}')`);\n  } else {\n    conditions.push(`(o.object_name = '${sqlString(s.table)}')`);\n  }\n}\nconst selectedFilter = `AND (${conditions.join(' OR ')})`;\nconst systemFilter = excludeSystem ? `AND o.owner NOT IN (${systemSchemas.map(s => `'${s}'`).join(',')})` : '';\n\nconst query = `\nWITH object_base AS (\n  SELECT *\n  FROM (\n    SELECT\n      o.owner,\n      o.object_name AS table_name,\n      o.object_type,\n      tc.comments AS table_comment,\n      TO_NUMBER(EXTRACTVALUE(\n        DBMS_XMLGEN.GETXMLTYPE(\n          'SELECT COUNT(*) AS CNT FROM (SELECT 1 FROM \"' || REPLACE(o.owner, '\"', '\"\"') || '\".\"' || REPLACE(o.object_name, '\"', '\"\"') || '\" WHERE ROWNUM <= ${sampleRows})'\n        ),\n        '/ROWSET/ROW/CNT'\n      )) AS sample_row_count\n    FROM all_objects o\n    LEFT JOIN all_tab_comments tc\n      ON tc.owner = o.owner\n     AND tc.table_name = o.object_name\n    WHERE o.object_type IN (${objectTypes.join(',')})\n      AND o.status = 'VALID'\n      ${selectedFilter}\n      ${systemFilter}\n    ORDER BY o.owner, o.object_name\n  )\n  WHERE ROWNUM <= ${maxEntities}\n),\npk_cols AS (\n  SELECT ac.owner, acc.table_name, acc.column_name, 'S' AS is_primary_key\n  FROM all_constraints ac\n  JOIN all_cons_columns acc\n    ON acc.owner = ac.owner\n   AND acc.constraint_name = ac.constraint_name\n  WHERE ac.constraint_type = 'P'\n),\nfk_cols AS (\n  SELECT\n    ac.owner,\n    acc.table_name,\n    acc.column_name,\n    rac.owner AS referenced_owner,\n    rac.table_name AS referenced_table,\n    rac.column_name AS referenced_column\n  FROM all_constraints ac\n  JOIN all_cons_columns acc\n    ON acc.owner = ac.owner\n   AND acc.constraint_name = ac.constraint_name\n  JOIN all_constraints rc\n    ON rc.owner = ac.r_owner\n   AND rc.constraint_name = ac.r_constraint_name\n  JOIN all_cons_columns rac\n    ON rac.owner = rc.owner\n   AND rac.constraint_name = rc.constraint_name\n   AND rac.position = acc.position\n  WHERE ac.constraint_type = 'R'\n),\ncolumn_base AS (\n  SELECT\n    ob.owner,\n    ob.table_name,\n    ob.object_type,\n    ob.table_comment,\n    ob.sample_row_count,\n    c.column_id,\n    c.column_name,\n    c.data_type,\n    c.data_length,\n    c.data_precision,\n    c.data_scale,\n    c.nullable,\n    cc.comments AS column_comment,\n    NVL(pk.is_primary_key, 'N') AS is_primary_key,\n    CASE WHEN fk.referenced_table IS NOT NULL THEN 'S' ELSE 'N' END AS is_foreign_key,\n    fk.referenced_owner,\n    fk.referenced_table,\n    fk.referenced_column,\n    '\"' || REPLACE(ob.owner, '\"', '\"\"') || '\".\"' || REPLACE(ob.table_name, '\"', '\"\"') || '\"' AS q_table,\n    '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' AS q_column,\n    CASE\n      WHEN c.data_type IN ('DATE') THEN 'TO_CHAR(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || ', ''YYYY-MM-DD HH24:MI:SS'')'\n      WHEN c.data_type LIKE 'TIMESTAMP%' THEN 'TO_CHAR(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || ', ''YYYY-MM-DD HH24:MI:SS.FF'')'\n      WHEN c.data_type IN ('CLOB', 'NCLOB') THEN 'DBMS_LOB.SUBSTR(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || ', 120, 1)'\n      WHEN c.data_type IN ('BLOB', 'BFILE', 'LONG RAW') THEN '''[valor binário não exibido]'''\n      WHEN c.data_type = 'RAW' THEN 'RAWTOHEX(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || ')'\n      ELSE 'SUBSTR(TO_CHAR(' || '\"' || REPLACE(c.column_name, '\"', '\"\"') || '\"' || '), 1, 120)'\n    END AS value_expr\n  FROM object_base ob\n  JOIN all_tab_columns c\n    ON c.owner = ob.owner\n   AND c.table_name = ob.table_name\n  LEFT JOIN all_col_comments cc\n    ON cc.owner = c.owner\n   AND cc.table_name = c.table_name\n   AND cc.column_name = c.column_name\n  LEFT JOIN pk_cols pk\n    ON pk.owner = c.owner\n   AND pk.table_name = c.table_name\n   AND pk.column_name = c.column_name\n  LEFT JOIN fk_cols fk\n    ON fk.owner = c.owner\n   AND fk.table_name = c.table_name\n   AND fk.column_name = c.column_name\n  WHERE c.data_type NOT IN ('LONG')\n),\nprofiled AS (\n  SELECT\n    cb.owner,\n    cb.table_name,\n    cb.object_type,\n    cb.table_comment,\n    cb.sample_row_count,\n    cb.column_id,\n    cb.column_name,\n    cb.data_type,\n    cb.data_length,\n    cb.data_precision,\n    cb.data_scale,\n    cb.nullable,\n    cb.column_comment,\n    cb.is_primary_key,\n    cb.is_foreign_key,\n    cb.referenced_owner,\n    cb.referenced_table,\n    cb.referenced_column,\n    TO_NUMBER(EXTRACTVALUE(\n      DBMS_XMLGEN.GETXMLTYPE(\n        'SELECT COUNT(*) AS CNT FROM (SELECT 1 FROM ' || cb.q_table || ' WHERE ROWNUM <= ${sampleRows} AND ' || cb.q_column || ' IS NOT NULL)'\n      ),\n      '/ROWSET/ROW/CNT'\n    )) AS non_null_count_sample,\n    EXTRACTVALUE(\n      DBMS_XMLGEN.GETXMLTYPE(\n        'SELECT LISTAGG(V, '' | '') WITHIN GROUP (ORDER BY V) AS VALS FROM (SELECT DISTINCT ' || cb.value_expr || ' AS V FROM ' || cb.q_table || ' WHERE ROWNUM <= ${sampleRows} AND ' || cb.q_column || ' IS NOT NULL AND ROWNUM <= ${maxExamples}) WHERE V IS NOT NULL'\n      ),\n      '/ROWSET/ROW/VALS'\n    ) AS sample_values\n  FROM column_base cb\n)\nSELECT\n  owner,\n  table_name,\n  object_type,\n  table_comment,\n  sample_row_count,\n  column_id,\n  column_name,\n  data_type,\n  data_length,\n  data_precision,\n  data_scale,\n  nullable,\n  column_comment,\n  is_primary_key,\n  is_foreign_key,\n  referenced_owner,\n  referenced_table,\n  referenced_column,\n  non_null_count_sample,\n  sample_values\nFROM profiled\nWHERE non_null_count_sample > 0\nORDER BY owner, table_name, column_id\n`;\n\nreturn [{\n  json: {\n    ...cfg,\n    query,\n    selected_tables_parsed: selected,\n    generated_query_at: new Date().toISOString(),\n    effective_sample_rows: sampleRows,\n    effective_max_examples: maxExamples,\n  }\n}];\n"
+      },
+      "id": "b5e0deb3-642f-4ee7-8432-aa38538e8e43",
+      "name": "Build SQL Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -800,
+        1360
+      ],
+      "notes": "Monta SQL apenas para as tabelas informadas em selected_tables."
+    },
+    {
+      "parameters": {
+        "operation": "execute",
+        "query": "{{ $json.query }}",
+        "options": {}
+      },
+      "id": "864eef50-d41a-4f5e-9916-6a218ce406a3",
+      "name": "Query ERP Database",
+      "type": "n8n-nodes-base.oracleDatabase",
+      "typeVersion": 1,
+      "position": [
+        -576,
+        1360
+      ],
+      "alwaysOutputData": true,
+      "notes": "Seleciona metadados e amostra de até 150 linhas apenas das tabelas escolhidas."
+    },
+    {
+      "parameters": {
+        "jsCode": "\nfunction get(row, key) {\n  if (!row) return undefined;\n  if (row[key] !== undefined) return row[key];\n  if (row[key.toUpperCase()] !== undefined) return row[key.toUpperCase()];\n  const compact = key.replace(/_/g, '').toUpperCase();\n  for (const k of Object.keys(row)) {\n    if (k.replace(/_/g, '').toUpperCase() === compact) return row[k];\n  }\n  return undefined;\n}\nfunction clean(value) { return String(value ?? '').trim(); }\nfunction n(value) { const x = Number(value); return Number.isFinite(x) ? x : 0; }\n\nconst cfg = $('Configure Parameters').first().json;\nconst rows = $input.all().map(i => i.json).filter(r => clean(get(r, 'table_name')) && clean(get(r, 'column_name')));\n\nif (rows.length === 0) {\n  throw new Error('A consulta Oracle não retornou atributos não nulos na amostra. Confira selected_tables, schema_owner_default, permissões e se as tabelas possuem dados nas primeiras 150 linhas.');\n}\n\nconst groups = new Map();\nfor (const r of rows) {\n  const owner = clean(get(r, 'owner'));\n  const tableName = clean(get(r, 'table_name'));\n  const key = `${owner}.${tableName}`;\n  if (!groups.has(key)) {\n    groups.set(key, {\n      owner,\n      table_name: tableName,\n      object_type: clean(get(r, 'object_type')),\n      table_comment: clean(get(r, 'table_comment')),\n      sample_row_count: n(get(r, 'sample_row_count')),\n      attributes: []\n    });\n  }\n  groups.get(key).attributes.push({\n    column_id: n(get(r, 'column_id')),\n    column_name: clean(get(r, 'column_name')),\n    data_type: clean(get(r, 'data_type')),\n    data_length: n(get(r, 'data_length')),\n    data_precision: get(r, 'data_precision'),\n    data_scale: get(r, 'data_scale'),\n    nullable: clean(get(r, 'nullable')),\n    oracle_comment: clean(get(r, 'column_comment')),\n    is_primary_key: clean(get(r, 'is_primary_key')),\n    is_foreign_key: clean(get(r, 'is_foreign_key')),\n    referenced_owner: clean(get(r, 'referenced_owner')),\n    referenced_table: clean(get(r, 'referenced_table')),\n    referenced_column: clean(get(r, 'referenced_column')),\n    non_null_count_sample: n(get(r, 'non_null_count_sample')),\n    sample_values: clean(get(r, 'sample_values'))\n  });\n}\n\nconst schema = {\n  type: 'object',\n  additionalProperties: false,\n  required: ['entity_name', 'entity_description', 'confidence', 'attributes', 'warnings'],\n  properties: {\n    entity_name: { type: 'string' },\n    entity_description: { type: 'string' },\n    confidence: { type: 'string', enum: ['alta', 'media', 'baixa'] },\n    attributes: {\n      type: 'array',\n      items: {\n        type: 'object',\n        additionalProperties: false,\n        required: ['field', 'description', 'confidence'],\n        properties: {\n          field: { type: 'string' },\n          description: { type: 'string' },\n          confidence: { type: 'string', enum: ['alta', 'media', 'baixa'] }\n        }\n      }\n    },\n    warnings: { type: 'array', items: { type: 'string' } }\n  }\n};\n\nconst systemPrompt = `Você é um analista de dados documentando um banco Oracle para criar um README técnico-funcional.\n\nRegras obrigatórias:\n1. Use apenas as evidências fornecidas: nome da tabela, nome da coluna, tipo, comentários Oracle, chaves, referências e amostras de valores.\n2. Não invente regras de negócio. Quando a evidência for fraca, escreva uma descrição conservadora e marque confiança baixa.\n3. Se valores de exemplo parecerem dado pessoal, documento, telefone, e-mail, placa, endereço ou informação sensível, ignore o valor literal e descreva o campo genericamente.\n4. A resposta deve ser em português do Brasil.\n5. Retorne somente JSON no schema solicitado.\n6. Mantenha descrições curtas, no padrão README: uma frase por entidade e uma frase por campo.`;\n\nconst out = [];\nfor (const entity of groups.values()) {\n  entity.attributes.sort((a,b) => a.column_id - b.column_id);\n  const compactProfile = entity.attributes.map(a => ({\n    campo: a.column_name,\n    tipo: a.data_type,\n    comentario_oracle: a.oracle_comment || null,\n    pk: a.is_primary_key === 'S',\n    fk: a.is_foreign_key === 'S',\n    referencia: a.is_foreign_key === 'S' ? `${a.referenced_owner}.${a.referenced_table}.${a.referenced_column}` : null,\n    nulos_na_amostra: Math.max(0, entity.sample_row_count - a.non_null_count_sample),\n    nao_nulos_na_amostra: a.non_null_count_sample,\n    exemplos: a.sample_values || null\n  }));\n\n  const userPrompt = `Contexto de negócio informado: ${cfg.business_context}\\n\\nDocumente a entidade abaixo.\\n\\nEntidade: ${entity.owner}.${entity.table_name}\\nTipo: ${entity.object_type}\\nComentário Oracle da entidade: ${entity.table_comment || '(sem comentário cadastrado)'}\\nLinhas analisadas na amostra: ${entity.sample_row_count}\\nAtributos com pelo menos 1 valor não nulo na amostra:\\n${JSON.stringify(compactProfile, null, 2)}\\n\\nRetorne:\\n- entity_name: usar o nome completo OWNER.TABLE;\\n- entity_description: descrição funcional provável da entidade;\\n- attributes: um item por atributo listado;\\n- warnings: alertas se houver baixa confiança, nomes ambíguos ou risco de dado sensível.`;\n\n  out.push({\n    json: {\n      entity_key: `${entity.owner}.${entity.table_name}`,\n      owner: entity.owner,\n      table_name: entity.table_name,\n      profile: entity,\n      openaiBody: {\n        model: cfg.openai_model,\n        input: [\n          { role: 'system', content: [{ type: 'input_text', text: systemPrompt }] },\n          { role: 'user', content: [{ type: 'input_text', text: userPrompt }] }\n        ],\n        text: {\n          format: {\n            type: 'json_schema',\n            name: 'oracle_table_documentation',\n            strict: true,\n            schema\n          }\n        }\n      }\n    }\n  });\n}\n\nreturn out;\n"
+      },
+      "id": "a4916d9a-b929-440b-aa02-eace705989b1",
+      "name": "Prepare Entity-Specific Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -320,
+        1360
+      ],
+      "notes": "Agrupa atributos por tabela e monta um prompt por entidade."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/responses",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpBearerAuth",
+        "sendHeaders": false,
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify($json.openaiBody) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "676314e8-7194-441c-80a1-d27cdad0f014",
+      "name": "Infer Descriptions with AI",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        1360
+      ],
+      "notes": "Usa a Responses API da OpenAI. Configure OPENAI_API_KEY no ambiente do n8n ou preencha openai_api_key no node de parâmetros. "
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Configure Parameters",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configure Parameters": {
+      "main": [
+        [
+          {
+            "node": "Build SQL Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build SQL Query": {
+      "main": [
+        [
+          {
+            "node": "Query ERP Database",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query ERP Database": {
+      "main": [
+        [
+          {
+            "node": "Prepare Entity-Specific Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Entity-Specific Prompt": {
+      "main": [
+        [
+          {
+            "node": "Infer Descriptions with AI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Infer Descriptions with AI": {
+      "main": [
+        [
+          {
+            "node": "Generate Data Dicionary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "nodeGroups": []
+}
