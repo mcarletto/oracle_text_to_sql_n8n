@@ -17,13 +17,7 @@ The Text-to-SQL workflow generates SQL for review. It does not execute the gener
 1. In n8n, choose Workflow → Import from File and select a JSON file.
 2. Reconnect credentials in n8n: Oracle, Google Drive, OpenAI Chat Model, and HTTP Bearer Auth as applicable.
 3. In the Drive workflow, select the source documents and destination folder after import.
-4. Replace SEU_SCHEMA, EXEMPLO_TABELA_1, EXEMPLO_TABELA_2, and the fictitious minimundo with approved values.
+4. Replace SEU_SCHEMA, EXEMPLO_TABELA_1, EXEMPLO_TABELA_2, and the fictitious business specification with approved values.
 5. Use a read-only Oracle account. The metadata-documentation flow samples rows and sends evidence to an AI provider; do not use sensitive tables for a public demo.
 
 The exports are inactive, contain no pinned execution data, and have credential references and Drive file/folder identifiers removed. Placeholder inputs must be configured before execution.
-
-## Portfolio / resumo
-
-These sanitized workflow files are shared for portfolio review. They omit live credentials, private Drive references, real minimundo text, and environment-specific schema/table selections.
-
-Os fluxos demonstram inventário de metadados Oracle, escopo relacional, documentação assistida por IA e geração de consultas SQL Oracle. As versões publicadas usam placeholders e precisam de credenciais e arquivos autorizados para execução.
